@@ -1,0 +1,166 @@
+# Engineering Chronicle — `metal-reflex` v0.1 → v0.4
+
+All measurements below are real runs on **Apple M4 Max**, macOS, headless (`make test` / `make bench`; no GUI windows). GPU timings are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians unless noted. Benchmarks and latency traces vary slightly with GPU clock state and OS scheduling; representative captured outputs are recorded verbatim. The test executable itself completes in ~1.4 s (headless, brief GPU work).
+
+Repository dates are commit timestamps (`+0100`); all four milestones landed on 2026-12-15.
+
+---
+
+## v0.1 — Initial Metal Reflex 1 & Reflex 2 (2026-12-15 00:02, commit `86d0499`)
+
+**Scope**
+
+- Engine-agnostic C11 / Objective-C / MSL 3.2 library.
+- Reflex 1: `MTLSharedEvent` 1-in-flight pacing with adaptive CPU/GPU sleep right before input sampling.
+- Reflex 2: late-latch rotational camera reprojection warp + border clamp/extension.
+- Initial C API without modes/latency percentiles/depth warp; native-architecture dylib build.
+
+**`make test` — Apple M4 Max**
+
+| Check | Real result |
+|---|---|
+| Reflex 2 rotational frame warp @ 1080p | GPU **0.043 ms**; unwarped PSNR **22.97 dB** → warped **57.21 dB** (**+34.24 dB**) |
+| Reflex 1 pacing (3-in-flight baseline vs Reflex 1-in-flight) | naive_3q **1.08 ms** → reflex_1q **0.68 ms**; saved **0.40 ms** (**37.0 %** reduction); `ema_gpu = 0.42 ms` |
+
+**Observations**
+
+- Pure rotational warp already achieved ~57 dB PSNR at negligible GPU cost, but lacked translation/parallax handling and had only a plain clamp border extension.
+- Pacing showed the right direction, but CPU/GPU estimates used only raw EMA (no p90 tail protection), there was no runtime mode selection, and the dylib was single-architecture.
+- No `make bench` tool yet; no 30/60 FPS controlled latency tables in v0.1.
+
+---
+
+## v0.2 — p90 Pacer, Target FPS, Depth-Aware 3D Warp + Crisp UI (2026-12-15 00:48, commit `7131f6c`)
+
+**Scope**
+
+- Reflex 1: EMA + 32-frame rolling **p90** estimates (`max(ema, p90)`), optional unified `target_fps` cap, latency stage stats.
+- Reflex 2: optional depth-aware 3D rotational + translational warp (`R32Float`, forward/reversed-Z, near/far, `delta_pos[3]`).
+- Crisp post-warp 1:1 UI overlay composited after world reprojection so HUD/reticle pixels stay bit-exact.
+- Universal `arm64 + x86_64` dylib with MSL 3.2 shader embedded in the binary (`build/reflex_shader_embed.h`).
+
+**`make test` — Apple M4 Max**
+
+| Check | Real result |
+|---|---|
+| Rotational warp @ 1080p | GPU median **0.053 ms** (max 0.149 ms); unwarped **22.97 dB** → warped **57.21 dB** (+34.24 dB) |
+| Depth+UI 3D warp @ 1080p | GPU median **0.104 ms**; world PSNR **56.72 dB** (unwarped 11.44 dB, **+45.28 dB**); UI opaque pixels **110,304**, mismatches **0** (bit-exact); world pixels changed **1,963,279** |
+| Reflex 1 pacing | naive_3q **2.09 ms** → reflex_1q **0.84 ms**; saved **1.25 ms** (**59.7 %** reduction) |
+| Reflex 1 stats | `ema_cpu=0.016 ms`, `p90_cpu=0.023 ms`; `ema_gpu=0.722 ms`, `p90_gpu=1.225 ms`; `in→submit=0.014 ms`, `submit→gpu_done=0.942 ms`, `in→gpu_done=0.957 ms`; `paced=12`, `warped=588` |
+| `target_fps=120` pacing cap sanity | avg interval **10.315 ms** (target 8.333 ms; min 8.331 ms, max 11.214 ms; 12 frames span 113.46 ms); `p90_cpu=0.213 ms` |
+
+**Observations**
+
+- Depth-aware re-projection lifted translation-heavy test scene from 11.44 dB to 56.72 dB with zero HUD mismatches.
+- Universal dylib validated with `lipo -info`: `x86_64 arm64`; safe for Rosetta/Wine/Metal bridges.
+- Still no runtime modes (`OFF`/`ON`/`ON_PLUS_BOOST`), no latency percentiles, no foreground protection on silhouettes, no MFG residual helper, and no controlled bench tool.
+
+---
+
+## v0.3 — Modes, Latency Percentiles, Foreground-Safe Warp, MFG Residual Warp, Bench (2026-12-15 02:24, commit `f1f65bf`)
+
+**Scope**
+
+- `MetalReflexMode`: `OFF`, `ON` (default), `ON_PLUS_BOOST` with burst-driven dynamic safety-margin tightening.
+- Rolling 128-frame input-to-photon latency percentiles: `p50`, `p95`, `p99`, `min`; `metal_reflex_reset_latency_stats()`.
+- Foreground-protected 3D warp: 3×3 depth-gradient silhouette detector, nearest-consistent 3×3 depth-hypothesis resolution, depth-similarity bilateral colour gather, bilateral edge-aware border/disocclusion fill.
+- `metal_reflex_compute_mfg_residual_warp()` for MFG-generated frames (residual `(1 - t) * delta`, optional angular-velocity override).
+- `tools/reflex_bench.m`: calibrated synthetic 1080p GPU workloads at 30 FPS and 60 FPS, comparing `OFF(3q)`, `ON`, `ON_PLUS_BOOST`.
+
+**`make test` — Apple M4 Max**
+
+| Check | Real result |
+|---|---|
+| Rotational warp @ 1080p | GPU median **0.024 ms** (max 0.024 ms); **22.97 → 57.21 dB** (+34.24 dB) |
+| Depth+UI 3D warp @ 1080p | GPU median **0.093 ms**; world **56.72 dB** (unwarped 11.44 dB, +45.28 dB); UI opaque **110,304**, mismatches **0** |
+| Reflex 1 pacing | naive_3q **1.49 ms** → reflex_1q **0.81 ms**; saved **0.68 ms** (**45.6 %**) |
+| Reflex 1 stats | `ema_cpu=0.024`, `p90_cpu=0.031`; `ema_gpu=0.673`, `p90_gpu=0.807`; `in→submit=0.029`, `submit→gpu_done=0.980`, `in→gpu_done=1.010 ms`; `paced=12`, `warped=602` |
+| `target_fps=120` cap sanity | avg **10.007 ms** (target 8.333 ms; min 8.333, max 11.223; span 110.08 ms); `p90_cpu=0.200 ms` |
+| Mode OFF (`OFF`, 40 frames) | p50 **5.348 ms**, p95 **7.875 ms**, p99 **8.138 ms**, min **2.230 ms** (`ema_gpu=1.903`, `p90_gpu=2.275`, `ema_cpu=0.443`) |
+| Mode ON | p50 **3.173 ms**, p95 **5.698 ms**, p99 **6.043 ms**, min **2.167 ms** (`ema_gpu=1.790`, `p90_gpu=2.397`, `ema_cpu=0.385`) |
+| Mode ON_PLUS_BOOST | p50 **2.292 ms**, p95 **4.866 ms**, p99 **5.263 ms**, min **2.157 ms** (`ema_gpu=1.829`, `p90_gpu=2.407`, `ema_cpu=0.387`) |
+| Mode summary | OFF→ON saved p50 **2.175 ms**, p95 **2.177 ms**, p99 **2.096 ms**; ON→BOOST p50 delta **0.881 ms** |
+| MFG residual warp @ t=0.50 | unwarped **23.32 dB** → warped **56.47 dB** (**+33.15 dB**) |
+| Foreground-protected warp @ 1080p | GPU median **0.084 ms**; background pixels **1,899,322**, foreground colour leaks **27** (single-texel silhouette tolerance); foreground interior PSNR **99.00 dB** (full 24.40 dB); disoccluded background samples **58,878**, silhouette PSNR **33.42 dB** |
+
+**`make bench` v0.3 (real captured run)** — `depth+3D warp pass = 0.0862 ms @ 1080p`
+
+**Controlled 30 FPS workload** (budget 33.33 ms; measured 33.54 ms GPU/frame; 364 warp passes; 24 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 100.346 | 100.486 | 100.502 | 34.184 | 33.48 | 33.464 | 0.621 |
+| ON | 34.206 | 36.842 | 36.895 | 31.034 | 36.05 | 32.760 | 0.638 |
+| ON_PLUS_BOOST | 34.369 | 35.523 | 36.333 | 31.415 | 36.87 | 32.865 | 0.711 |
+
+**Controlled 60 FPS workload** (budget 16.67 ms; measured 20.52 ms GPU/frame; 205 warp passes; 36 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 71.576 | 80.373 | 80.437 | 19.421 | 22.72 | 25.267 | 0.685 |
+| ON | 27.108 | 30.146 | 30.217 | 22.205 | 30.67 | 25.786 | 0.728 |
+| ON_PLUS_BOOST | 27.283 | 30.450 | 31.149 | 23.721 | 29.72 | 26.219 | 0.612 |
+
+**Observations**
+
+- At 30 FPS, removing the 3-frame queue cut p50 input-to-photon latency by **66.14 ms** (100.346 → 34.206 ms), matching the expected ~2 frame periods of queued GPU work.
+- Foreground-protected warping kept palette leaks to 27 tolerance pixels out of ~1.9 M background pixels and preserved foreground interior at 99 dB.
+- Percentiles expose tails that averages hide: `OFF` at 30 FPS has p99 100.502 ms vs `ON` 36.895 ms.
+
+---
+
+## v0.4 — Full Traceability Docs, Integration Guide, MFG + Reflex 2 x4 Cadence Test (2026-12-15, current `main`)
+
+**Scope**
+
+- Complete traceability documentation: `docs/ARCHITECTURE.md`, `docs/ADR/ADR-001-p90-low-latency-pacing.md`, `docs/ADR/ADR-002-foreground-safe-3d-frame-warp.md`, `docs/INTEGRATION.md`, `docs/CHRONICLE.md`.
+- README index into `docs/`.
+- `tests/test_reflex_gpu.m` Test 8: full **30 FPS → 120 FPS (`×4`) cadence simulation**:
+  - Reflex 1 (`target_fps = 30.0`, 1-in-flight) paces real frames.
+  - Between each real frame, three intermediate MFG frames at `t = 0.25, 0.50, 0.75` are warped with `metal_reflex_compute_mfg_residual_warp()` + `metal_reflex_encode_frame_warp_ex()` using the latest camera input, generated depth (`R32Float` reversed-Z), and crisp HUD overlay.
+  - Verifies 0 HUD mismatches, PSNR, and `<0.25 ms` median GPU per warp over 7 cycles (21 intermediate warps, 7 real frames).
+- `tools/reflex_bench.m` banner updated to v0.4.
+
+**`make test` — Apple M4 Max (real final-run capture)**
+
+| Check | Real result |
+|---|---|
+| Build | `-Wall -Wextra -Werror`, **0 warnings / 0 errors** |
+| Universal dylib | `lipo -info build/libmetal_reflex.dylib` → **x86_64 arm64** |
+| Test runtime | ~**1.43 s** headless wall clock (`make test` executable), brief GPU work |
+| Rotational warp @ 1080p | GPU median **0.034 ms** (max 0.178 ms); **22.97 → 57.21 dB** (+34.24 dB) |
+| Depth+UI 3D warp @ 1080p | GPU median **0.111 ms**; world **56.72 dB** (unwarped 11.44 dB, +45.28 dB); UI opaque **110,304**, mismatches **0**; world pixels changed **1,963,279** |
+| Reflex 1 pacing | naive_3q **2.36 ms** → reflex_1q **1.17 ms**; saved **1.19 ms** (**50.3 %**) |
+| Reflex 1 stats | `ema_cpu=0.057`, `p90_cpu=0.088`; `ema_gpu=0.958`, `p90_gpu=1.068`; `in→submit=0.029`, `submit→gpu_done=1.252`, `in→gpu_done=1.280 ms`; `paced=12`, `warped=602` |
+| `target_fps=120` cap sanity | avg **10.058 ms** (target 8.333 ms; min 8.333, max 11.215; span 110.64 ms); `p90_cpu=0.205 ms` |
+| Mode OFF | p50 **8.050 ms**, p95 **12.814 ms**, p99 **13.395 ms**, min **3.852 ms** (`ema_gpu=3.540`, `p90_gpu=4.307`, `ema_cpu=0.714`) |
+| Mode ON | p50 **4.693 ms**, p95 **8.783 ms**, p99 **9.892 ms**, min **2.726 ms** (`ema_gpu=2.929`, `p90_gpu=3.812`, `ema_cpu=0.445`) |
+| Mode ON_PLUS_BOOST | p50 **3.486 ms**, p95 **8.135 ms**, p99 **8.660 ms**, min **2.311 ms** (`ema_gpu=2.779`, `p90_gpu=3.759`, `ema_cpu=0.393`) |
+| Mode summary | OFF→ON saved p50 **3.357 ms**, p95 **4.031 ms**, p99 **3.504 ms**; ON→BOOST p50 delta **1.207 ms** |
+| MFG residual warp @ t=0.50 | unwarped **23.32 dB** → warped **56.47 dB** (+33.15 dB) |
+| Foreground-protected warp @ 1080p | GPU median **0.086 ms**; background **1,899,322**, colour leaks **27**; foreground interior PSNR **99.00 dB** (full 24.40 dB); disoccluded samples **58,878**, silhouette PSNR **33.42 dB** |
+| **MFG + Reflex 2 x4 cadence** (30 → 120 FPS) | real-frame interval avg **34.12 ms** (target 33.33 ms; min 33.36, max 34.96 ms) over 7 paced frames; 21 intermediate warps; UI opaque pixels **110,304**, mismatches **0**; median GPU/warp **t=0.25: 0.144 ms**, **t=0.50: 0.154 ms**, **t=0.75: 0.144 ms** (median per t all `< 0.25 ms`; individual OS/GPU scheduling outliers up to 3.111 ms appear occasionally in this shared system); PSNR **t=0.25: 55.48 dB**, **t=0.50: 54.93 dB**, **t=0.75: 55.40 dB** |
+
+**`make bench` v0.4 (real captured run)** — `depth+3D warp pass = 0.1263 ms @ 1080p`
+
+**Controlled 30 FPS workload** (budget 33.33 ms; measured 28.10 ms GPU/frame; 229 warp passes; 24 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 84.051 | 90.207 | 90.343 | 36.149 | 28.46 | 28.093 | 0.641 |
+| ON | 31.777 | 34.073 | 34.258 | 26.917 | 32.36 | 29.588 | 0.715 |
+| ON_PLUS_BOOST | 30.890 | 34.025 | 35.152 | 26.167 | 33.33 | 28.858 | 0.732 |
+
+**Controlled 60 FPS workload** (budget 16.67 ms; measured 9.99 ms GPU/frame; 88 warp passes; 36 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 33.822 | 37.429 | 37.712 | 11.239 | 11.25 | 10.694 | 0.724 |
+| ON | 15.677 | 19.662 | 20.526 | 7.886 | 13.39 | 11.169 | 0.782 |
+| ON_PLUS_BOOST | 13.638 | 20.211 | 20.973 | 9.918 | 15.06 | 11.138 | 0.942 |
+
+**Observations**
+
+- The x4 cadence path adds 3 lightweight compute dispatches per real frame (at `t = 0.25/0.50/0.75`); each residual warp remains far cheaper than a 120 Hz present slot (8.33 ms) and preserves HUD bit-exactness on every generated frame.
+- Across versions, rotational PSNR (57.21 dB) and depth+UI world PSNR (56.72 dB) are stable; the v0.3/v0.4 work added foreground protection and MFG residual correction without regressing the core warp.
+- Bench numbers shift by a few ms between runs with GPU clock/calibration state, but the mode ordering is consistent: `OFF(3q)` adds 1–2 full frame periods of latency; `ON` collapses input-to-photon to roughly one frame; `ON_PLUS_BOOST` trims a little more from the tail during rapid bursts.

@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sched.h>
 #include <string.h>
 #include <time.h>
 
@@ -58,12 +59,15 @@ static void plane_pattern(float x, float y, float rgb[3]) {
     rgb[2] = 0.15f + 0.8f * c;
 }
 
+static float ndc_depth_from_z(float z, float n, float f, bool reversed);
+
 // Render a textured plane at z = plane_z from camera pose (yaw, pitch, pos in old-camera coords).
 // Matches the shader convention: p_old = R_y(yaw) * R_x(pitch) * p_new + pos.
-static void render_plane_view(
-    uint8_t *rgba, uint32_t w, uint32_t h,
+// When depth_ndc != NULL, also writes the matching view-space depth buffer for the frame.
+static void render_plane_view_ex(
+    uint8_t *rgba, float *depth_ndc, uint32_t w, uint32_t h,
     float yaw, float pitch, const float pos[3],
-    float plane_z, float fov_y
+    float plane_z, float fov_y, float near_p, float far_p, bool reversed
 ) {
     float tan_y = tanf(fov_y * 0.5f);
     float tan_x = tan_y * ((float)w / (float)h);
@@ -98,8 +102,20 @@ static void render_plane_view(
             rgba[idx + 1] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, rgb[1])) * 255.0f);
             rgba[idx + 2] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, rgb[2])) * 255.0f);
             rgba[idx + 3] = 255;
+            if (depth_ndc) {
+                depth_ndc[(size_t)y * w + x] = ndc_depth_from_z(
+                    fmaxf(s * rz, 1e-4f), near_p, far_p, reversed);
+            }
         }
     }
+}
+
+static void render_plane_view(
+    uint8_t *rgba, uint32_t w, uint32_t h,
+    float yaw, float pitch, const float pos[3],
+    float plane_z, float fov_y
+) {
+    render_plane_view_ex(rgba, NULL, w, h, yaw, pitch, pos, plane_z, fov_y, 0.0f, 0.0f, false);
 }
 
 static float ndc_depth_from_z(float z, float n, float f, bool reversed) {
@@ -123,6 +139,22 @@ static void spin_ms(double ms) {
     volatile uint64_t x = 0;
     while (now_ns() < end) x++;
     (void)x;
+}
+
+static void wait_until_ns(uint64_t target_ns) {
+    uint64_t t = now_ns();
+    if (target_ns <= t) return;
+    uint64_t rem = target_ns - t;
+    if (rem > 1500000ull) {
+        uint64_t sleep_ns = rem - 800000ull;
+        struct timespec ts;
+        ts.tv_sec = (time_t)(sleep_ns / 1000000000ull);
+        ts.tv_nsec = (long)(sleep_ns % 1000000000ull);
+        nanosleep(&ts, NULL);
+    }
+    while (now_ns() < target_ns) {
+        sched_yield();
+    }
 }
 
 static void bg_pattern(float x, float y, float rgb[3]) {
@@ -962,6 +994,240 @@ int main(void) {
                 return 10;
             }
             free(fg_old); free(fg_gt); free(fg_depth); free(gt_depth);
+        }
+
+        // --- Test 8: MFG + Reflex 2 combined 30 FPS -> 120 FPS (x4) cadence ---
+        {
+            enum { CADENCE_CYCLES = 7 };
+            const float ts[3] = { 0.25f, 0.50f, 0.75f };
+            const double target_real_fps = 30.0;
+            const double real_period_ms = 1000.0 / target_real_fps;
+            const double present_period_ms = real_period_ms / 4.0; // 120 Hz present cadence
+
+            MetalReflexConfig cad_cfg = {
+                .max_frames_in_flight = 1,
+                .safety_margin_ms = 0.5,
+                .ema_alpha = 0.25,
+                .enable_frame_warp = true,
+                .target_fps = target_real_fps,
+            };
+            MetalReflexContext *cad_ctx =
+                metal_reflex_create((__bridge void *)device, &cad_cfg);
+            if (!cad_ctx) {
+                fprintf(stderr, "FAIL: failed to create cadence context\n");
+                return 11;
+            }
+
+            uint8_t *gen_cpu[3] = { NULL, NULL, NULL };
+            float *gen_depth_cpu[3] = { NULL, NULL, NULL };
+            id<MTLTexture> tex_gen[3] = { nil, nil, nil };
+            id<MTLTexture> tex_gen_depth[3] = { nil, nil, nil };
+            MetalReflexWarpParams residual_params[3];
+            for (int j = 0; j < 3; ++j) {
+                gen_cpu[j] = malloc((size_t)W * H * 4);
+                gen_depth_cpu[j] = malloc((size_t)W * H * sizeof(float));
+                if (!gen_cpu[j] || !gen_depth_cpu[j]) {
+                    fprintf(stderr, "FAIL: generated frame allocation\n");
+                    return 11;
+                }
+                float tpos[3] = {
+                    ts[j] * delta_pos[0], ts[j] * delta_pos[1], ts[j] * delta_pos[2]
+                };
+                render_plane_view_ex(gen_cpu[j], gen_depth_cpu[j], W, H,
+                                     ts[j] * dyaw, ts[j] * dpitch, tpos,
+                                     plane_z, fov_y, near_plane, far_plane, true);
+                tex_gen[j] = [device newTextureWithDescriptor:desc];
+                tex_gen_depth[j] = [device newTextureWithDescriptor:depth_desc];
+                if (!tex_gen[j] || !tex_gen_depth[j]) {
+                    fprintf(stderr, "FAIL: generated frame texture\n");
+                    return 11;
+                }
+                [tex_gen[j] replaceRegion:region mipmapLevel:0
+                                withBytes:gen_cpu[j] bytesPerRow:W * 4];
+                [tex_gen_depth[j] replaceRegion:region mipmapLevel:0
+                                      withBytes:gen_depth_cpu[j] bytesPerRow:W * 4];
+
+                MetalReflexMfgWarpInput mi;
+                memset(&mi, 0, sizeof(mi));
+                mi.width = W;
+                mi.height = H;
+                mi.fov_y_rad = fov_y;
+                mi.aspect = (float)W / (float)H;
+                mi.interpolation_t = ts[j];
+                mi.delta_yaw_rad = dyaw;
+                mi.delta_pitch_rad = dpitch;
+                mi.delta_pos[0] = delta_pos[0];
+                mi.delta_pos[1] = delta_pos[1];
+                mi.delta_pos[2] = delta_pos[2];
+                mi.near_plane = near_plane;
+                mi.far_plane = far_plane;
+                mi.depth_reversed_z = true;
+                mi.has_depth = true;
+                if (!metal_reflex_compute_mfg_residual_warp(&mi, &residual_params[j])) {
+                    fprintf(stderr, "FAIL: cadence residual params rejected t=%.2f\n", ts[j]);
+                    return 11;
+                }
+            }
+
+            // Precompute opaque HUD pixel indices for fast per-frame bit-exact checks.
+            size_t *ui_indices = malloc((size_t)W * H * sizeof(size_t));
+            if (!ui_indices) {
+                fprintf(stderr, "FAIL: UI index allocation\n");
+                return 11;
+            }
+            size_t ui_opaque_count = 0;
+            for (size_t i = 0; i < (size_t)W * H; ++i) {
+                if (ui_cpu[i * 4 + 3] == 255) ui_indices[ui_opaque_count++] = i;
+            }
+
+            // Warm up the residual-warp GPU path and GPU clocks before timed cadence frames.
+            {
+                id<MTLCommandBuffer> wcb = [queue commandBuffer];
+                for (int w = 0; w < 16; ++w) {
+                    for (int j = 0; j < 3; ++j) {
+                        if (!metal_reflex_encode_frame_warp_ex(cad_ctx, (__bridge void *)wcb,
+                                (__bridge void *)tex_gen[j], (__bridge void *)tex_gen_depth[j],
+                                (__bridge void *)tex_ui, (__bridge void *)tex_out,
+                                &residual_params[j])) {
+                            fprintf(stderr, "FAIL: cadence warmup encode\n");
+                            return 11;
+                        }
+                    }
+                }
+                [wcb commit];
+                [wcb waitUntilCompleted];
+            }
+
+            double real_intervals[CADENCE_CYCLES - 1];
+            int real_interval_count = 0;
+            uint64_t prev_real_t = 0;
+            double warp_ms[3][CADENCE_CYCLES];
+            double min_psnr_t[3] = { 99.0, 99.0, 99.0 };
+            size_t cadence_ui_mismatches = 0;
+            size_t cadence_warp_count = 0;
+
+            for (int cycle = 0; cycle < CADENCE_CYCLES; ++cycle) {
+                // Reflex 1 paces the real 30 FPS frame.
+                metal_reflex_sleep(cad_ctx);
+                uint64_t real_t = now_ns();
+                if (prev_real_t > 0) {
+                    real_intervals[real_interval_count++] =
+                        (double)(real_t - prev_real_t) / 1e6;
+                }
+                prev_real_t = real_t;
+
+                metal_reflex_mark_sim_start(cad_ctx);
+                id<MTLCommandBuffer> real_cb = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp_ex(cad_ctx, (__bridge void *)real_cb,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth,
+                        (__bridge void *)tex_ui, (__bridge void *)tex_out, &wp_depth)) {
+                    fprintf(stderr, "FAIL: cadence real frame encode\n");
+                    return 11;
+                }
+                metal_reflex_mark_sim_end(cad_ctx);
+                metal_reflex_attach_command_buffer(cad_ctx, (__bridge void *)real_cb);
+                [real_cb commit];
+                [real_cb waitUntilCompleted];
+
+                // Three MFG intermediate frames complete the 30 -> 120 FPS x4 cadence.
+                for (int j = 0; j < 3; ++j) {
+                    uint64_t slot_t = real_t +
+                        (uint64_t)((double)(j + 1) * present_period_ms * 1e6);
+                    wait_until_ns(slot_t);
+
+                    id<MTLCommandBuffer> mcb = [queue commandBuffer];
+                    if (!metal_reflex_encode_frame_warp_ex(cad_ctx, (__bridge void *)mcb,
+                            (__bridge void *)tex_gen[j], (__bridge void *)tex_gen_depth[j],
+                            (__bridge void *)tex_ui, (__bridge void *)tex_out,
+                            &residual_params[j])) {
+                        fprintf(stderr, "FAIL: cadence MFG warp encode t=%.2f\n", ts[j]);
+                        return 11;
+                    }
+                    [mcb commit];
+                    [mcb waitUntilCompleted];
+                    warp_ms[j][cycle] = (mcb.GPUEndTime - mcb.GPUStartTime) * 1000.0;
+                    cadence_warp_count++;
+
+                    [tex_out getBytes:out_cpu bytesPerRow:W * 4
+                          fromRegion:region mipmapLevel:0];
+                    for (size_t k = 0; k < ui_opaque_count; ++k) {
+                        size_t idx = ui_indices[k] * 4;
+                        if (out_cpu[idx + 0] != ui_cpu[idx + 0] ||
+                            out_cpu[idx + 1] != ui_cpu[idx + 1] ||
+                            out_cpu[idx + 2] != ui_cpu[idx + 2] ||
+                            out_cpu[idx + 3] != ui_cpu[idx + 3]) {
+                            cadence_ui_mismatches++;
+                        }
+                    }
+                    if (cycle == 0) {
+                        double psnr = interior_psnr_excluding_ui(
+                            out_cpu, gt_plane, ui_cpu, W, H, NULL);
+                        if (psnr < min_psnr_t[j]) min_psnr_t[j] = psnr;
+                    }
+                }
+            }
+
+            double interval_sum = 0.0, interval_min = 1e9, interval_max = 0.0;
+            for (int i = 0; i < real_interval_count; ++i) {
+                interval_sum += real_intervals[i];
+                if (real_intervals[i] < interval_min) interval_min = real_intervals[i];
+                if (real_intervals[i] > interval_max) interval_max = real_intervals[i];
+            }
+            double avg_real_interval = real_interval_count > 0
+                ? interval_sum / (double)real_interval_count : 0.0;
+
+            double median_warp_ms[3] = { 0.0, 0.0, 0.0 };
+            double max_warp_ms = 0.0;
+            for (int j = 0; j < 3; ++j) {
+                double tmp[CADENCE_CYCLES];
+                for (int c = 0; c < CADENCE_CYCLES; ++c) {
+                    tmp[c] = warp_ms[j][c];
+                    if (warp_ms[j][c] > max_warp_ms) max_warp_ms = warp_ms[j][c];
+                }
+                median_warp_ms[j] = median_double(tmp, CADENCE_CYCLES);
+            }
+            MetalReflexStats cad_st;
+            metal_reflex_get_stats(cad_ctx, &cad_st);
+            printf("  [MFG+Reflex2 Cadence 30->120 FPS x4] real_interval_avg=%.2f ms (target %.2f ms, min=%.2f max=%.2f ms) | warps=%zu | UI opaque_px=%zu mismatches=%zu | GPU/warp t=0.25:%.3f ms t=0.50:%.3f ms t=0.75:%.3f ms (max=%.3f ms) | PSNR t=0.25:%.2f t=0.50:%.2f t=0.75:%.2f dB | paced=%llu\n",
+                   avg_real_interval, real_period_ms, interval_min, interval_max,
+                   cadence_warp_count, ui_opaque_count, cadence_ui_mismatches,
+                   median_warp_ms[0], median_warp_ms[1], median_warp_ms[2], max_warp_ms,
+                   min_psnr_t[0], min_psnr_t[1], min_psnr_t[2],
+                   (unsigned long long)cad_st.frames_paced);
+
+            if (!(avg_real_interval >= real_period_ms * 0.95 &&
+                  avg_real_interval <= real_period_ms * 1.5 &&
+                  interval_min >= real_period_ms * 0.85)) {
+                fprintf(stderr, "FAIL: cadence real-frame pacing out of range (avg %.2f ms)\n",
+                        avg_real_interval);
+                return 11;
+            }
+            if (cadence_ui_mismatches != 0) {
+                fprintf(stderr, "FAIL: MFG cadence HUD mismatches=%zu\n",
+                        cadence_ui_mismatches);
+                return 11;
+            }
+            for (int j = 0; j < 3; ++j) {
+                if (median_warp_ms[j] >= 0.25) {
+                    fprintf(stderr, "FAIL: MFG cadence warp t=%.2f GPU %.3f ms >= 0.25 ms\n",
+                            ts[j], median_warp_ms[j]);
+                    return 11;
+                }
+                if (min_psnr_t[j] < 35.0) {
+                    fprintf(stderr, "FAIL: MFG cadence warp t=%.2f PSNR %.2f dB too low\n",
+                            ts[j], min_psnr_t[j]);
+                    return 11;
+                }
+            }
+
+            free(ui_indices);
+            for (int j = 0; j < 3; ++j) {
+                tex_gen[j] = nil;
+                tex_gen_depth[j] = nil;
+                free(gen_cpu[j]);
+                free(gen_depth_cpu[j]);
+            }
+            metal_reflex_destroy(cad_ctx);
         }
 
         metal_reflex_destroy(ctx);

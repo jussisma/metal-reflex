@@ -3,6 +3,14 @@
 Engine-agnostic, zero-dependency low-latency library for Apple Silicon / Intel Macs written in C11 / Objective-C / MSL 3.2.
 Ships as a universal binary (`arm64 + x86_64`) with the MSL 3.2 warp shader embedded directly into `libmetal_reflex.dylib` (safe to `dlopen` from native ARM64 apps and Rosetta x86_64 bridges such as WinMac/MacBox).
 
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md) — Reflex 1 p90/boost pacing with `MTLSharedEvent`, Reflex 2 depth-aware 3D warp + foreground protection + HUD composition, MFG residual warp integration.
+- [ADR-001: p90 + EMA Low-Latency Pacing](docs/ADR/ADR-001-p90-low-latency-pacing.md) — why 3-in-flight queues add 60–70 ms at 30 FPS, why p90+EMA beats raw EMA, `OFF`/`ON`/`ON_PLUS_BOOST` semantics.
+- [ADR-002: Foreground-Safe 3D Frame Warp](docs/ADR/ADR-002-foreground-safe-3d-frame-warp.md) — rotational vs depth-aware reprojection, silhouette smear prevention, bit-exact HUD preservation, residual warp over Multi-Frame Gen.
+- [Integration Guide](docs/INTEGRATION.md) — copy-pasteable C (`dlopen`), Objective-C (direct link), and Rust FFI examples, Wine/Metal bridge notes, and pairing with `libmetal_mfg.dylib`.
+- [Engineering Chronicle](docs/CHRONICLE.md) — dated v0.1 → v0.2 → v0.3 → v0.4 history with real M4 Max GPU timings, PSNR, and 30/60 FPS `make bench` latency tables.
+
 ## Two Decoupled Modules
 1. **Reflex 1 (`metal_reflex_sleep` + `MTLSharedEvent` pacing):** caps in-flight GPU queue depth to 1 and adaptively sleeps right before input sampling (`XInput` / `GameController` / mouse) using both EMA and a 32-frame rolling **p90** estimate of CPU/GPU frame time so transient spikes don't cause under-sleep or micro-stutter. An optional `MetalReflexConfig.target_fps` cap (`0.0` = uncapped, e.g. `60.0`, `120.0`, `144.0`) is integrated into the same sleep so pacing and latency minimization happen in one place.
 2. **Reflex 2 (`metal_reflex_encode_frame_warp` / `metal_reflex_encode_frame_warp_ex`, MSL 3.2):** late-latch camera reprojection warp + directional border disocclusion fill executed right before `present` (compatible with both real frames and `metal-mfg` generated frames).
@@ -16,6 +24,11 @@ Ships as a universal binary (`arm64 + x86_64`) with the MSL 3.2 warp shader embe
 - **Foreground-protected 3D warp:** `shaders/reflex_warp.metal` now uses a 3x3 depth-gradient silhouette detector, nearest-consistent 3x3 depth-hypothesis resolution, depth-similarity bilateral colour gathering, and bilateral edge-aware border/disocclusion fill so foreground objects don't smear across background disocclusions during fast camera turns.
 - **MFG residual warp:** `metal_reflex_compute_mfg_residual_warp()` computes the exact `MetalReflexWarpParams` for an MFG-generated frame from its interpolation factor `t` and the latest camera delta/angular velocity since the last real frame (`residual = (1 - t) * delta`), ready for `metal_reflex_encode_frame_warp()` / `_ex()` right before `present`.
 - **Stats (v0.2 retained):** `MetalReflexStats` also exposes `ema_cpu_sim_ms`, `p90_cpu_sim_ms`, `ema_gpu_ms`, `p90_gpu_ms`, `last_sleep_ms`, `last_input_to_submit_ms`, `last_submit_to_gpu_done_ms`, `last_input_to_gpu_done_ms`, `frames_paced`, and `frames_warped`.
+
+## v0.4 Verification & Traceability
+- Added full engineering traceability docs in [`docs/`](docs/): architecture, ADR-001, ADR-002, integration guide, and chronicle.
+- Added GPU Test 8 in `tests/test_reflex_gpu.m`: full **30 FPS → 120 FPS (`x4`) cadence** where Reflex 1 paces real frames and `metal_reflex_compute_mfg_residual_warp()` + `metal_reflex_encode_frame_warp_ex()` warp intermediate frames at `t = 0.25, 0.50, 0.75` with latest camera input, depth, and crisp HUD overlay. Verified **0 HUD mismatches** and **<0.25 ms median GPU per warp**.
+- Clean `-Wall -Wextra -Werror` build, universal `x86_64 arm64` dylib, headless GPU tests run in ~1.4 s.
 
 ## Build, GPU Verification & Benchmark
 ```sh
