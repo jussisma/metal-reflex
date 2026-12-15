@@ -2328,6 +2328,164 @@ int main(void) {
             free(md15_cpu);
         }
 
+        // --- Test 16 (v0.9): End-to-End observe_mv_async -> auto_foreground_lock Zero-Shake Warp ---
+        {
+            const float near16 = 0.1f, far16 = 100.0f;
+            const float fov16 = 65.0f * (float)M_PI / 180.0f;
+            const float aspect16 = (float)W / (float)H;
+            const float yaw16 = 1.5f * (float)M_PI / 180.0f;
+            const float pitch16 = -0.5f * (float)M_PI / 180.0f;
+            float *mv16_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+            float *md16_cpu = malloc((size_t)W * H * sizeof(float));
+            if (!mv16_cpu || !md16_cpu) {
+                fprintf(stderr, "FAIL: Test 16 allocation\n");
+                return 19;
+            }
+            MTLTextureDescriptor *mv16_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:W height:H mipmapped:NO];
+            mv16_desc.usage = MTLTextureUsageShaderRead;
+            mv16_desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex_mv16 = [device newTextureWithDescriptor:mv16_desc];
+            id<MTLTexture> tex_md16 = [device newTextureWithDescriptor:depth_desc];
+            if (!tex_mv16 || !tex_md16) {
+                fprintf(stderr, "FAIL: Test 16 texture allocation\n");
+                return 19;
+            }
+            const float scale_x16 = 1.0f / (float)W;
+            const float scale_y16 = 1.0f / (float)H;
+
+            // Scene A: central character at z=2.0 m over rotating z=20.0 m background.
+            render_mv_scene(mv16_cpu, md16_cpu, W, H, yaw16, pitch16,
+                            fov16, aspect16, true, 2.0f, 20.0f, near16, far16);
+            render_panorama(old_cpu, W, H, 0.0f, 0.0f, fov16);
+            render_panorama(gt_cpu, W, H, yaw16, pitch16, fov16);
+            for (uint32_t y = 0; y < H; ++y) {
+                const float cur_v = ((float)y + 0.5f) / (float)H;
+                for (uint32_t x = 0; x < W; ++x) {
+                    const float cur_u = ((float)x + 0.5f) / (float)W;
+                    const bool in_char = (cur_u >= 0.40f && cur_u <= 0.60f &&
+                                          cur_v >= 0.35f && cur_v <= 0.80f);
+                    if (!in_char) continue;
+                    const size_t i = (size_t)y * W + x;
+                    const uint8_t r = (uint8_t)(210 + ((x + y) & 15));
+                    old_cpu[i * 4 + 0] = r; old_cpu[i * 4 + 1] = 40; old_cpu[i * 4 + 2] = 35; old_cpu[i * 4 + 3] = 255;
+                    gt_cpu[i * 4 + 0] = r;  gt_cpu[i * 4 + 1] = 40;  gt_cpu[i * 4 + 2] = 35;  gt_cpu[i * 4 + 3] = 255;
+                }
+            }
+            [tex_mv16 replaceRegion:region mipmapLevel:0 withBytes:mv16_cpu bytesPerRow:W * 8];
+            [tex_md16 replaceRegion:region mipmapLevel:0 withBytes:md16_cpu bytesPerRow:W * 4];
+            [tex_depth replaceRegion:region mipmapLevel:0 withBytes:md16_cpu bytesPerRow:W * 4];
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:old_cpu bytesPerRow:W * 4];
+
+            // Observe camera motion from GPU motion vectors (also publishes the
+            // automatic foreground-lock cutoff suggestion into the context).
+            float yawM = 0.0f, pitchM = 0.0f;
+            id<MTLCommandBuffer> cb16m = [queue commandBuffer];
+            if (!metal_reflex_measure_camera_from_mv(
+                    ctx, (__bridge void *)cb16m, (__bridge void *)tex_mv16,
+                    (__bridge void *)tex_md16, W, H, scale_x16, scale_y16,
+                    fov16, aspect16, true, &yawM, &pitchM)) {
+                fprintf(stderr, "FAIL: Test 16 MV estimator\n");
+                return 19;
+            }
+            MetalReflexStats st16;
+            metal_reflex_get_stats(ctx, &st16);
+            const float auto_cut16 = st16.suggested_fg_lock_depth_m;
+
+            // Zero manual depth tuning: only auto_foreground_lock = true.
+            MetalReflexWarpParams wp16;
+            memset(&wp16, 0, sizeof(wp16));
+            wp16.width = W;
+            wp16.height = H;
+            wp16.delta_yaw_rad = yaw16;
+            wp16.delta_pitch_rad = pitch16;
+            wp16.fov_y_rad = fov16;
+            wp16.aspect = aspect16;
+            wp16.depth_reversed_z = true;
+            wp16.near_plane = near16;
+            wp16.far_plane = far16;
+            wp16.foreground_lock_depth_m = 0.0f;
+            wp16.auto_foreground_lock = true;
+            id<MTLCommandBuffer> cb16 = [queue commandBuffer];
+            if (!metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)cb16,
+                    (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                    (__bridge void *)tex_out, &wp16)) {
+                fprintf(stderr, "FAIL: Test 16 auto foreground-lock warp encode\n");
+                return 19;
+            }
+            [cb16 commit];
+            [cb16 waitUntilCompleted];
+            const double auto_gpu_ms = (cb16.GPUEndTime - cb16.GPUStartTime) * 1000.0;
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+
+            size_t fg16_mismatches = 0, fg16_interior_pixels = 0;
+            size_t bg16_leaks = 0, bg16_cnt = 0;
+            double bg16_mse = 0.0;
+            for (uint32_t y = 48; y < H - 48; ++y) {
+                const float cur_v = ((float)y + 0.5f) / (float)H;
+                for (uint32_t x = 48; x < W - 48; ++x) {
+                    const float cur_u = ((float)x + 0.5f) / (float)W;
+                    const size_t i = (size_t)y * W + x;
+                    const bool in_char = (cur_u >= 0.40f && cur_u <= 0.60f &&
+                                          cur_v >= 0.35f && cur_v <= 0.80f);
+                    if (in_char) {
+                        const float cur_u0 = ((float)(x - 2) + 0.5f) / (float)W;
+                        const float cur_u1 = ((float)(x + 3) + 0.5f) / (float)W;
+                        const float cur_v0 = ((float)(y - 2) + 0.5f) / (float)H;
+                        const float cur_v1 = ((float)(y + 3) + 0.5f) / (float)H;
+                        const bool interior = (cur_u0 >= 0.40f && cur_u1 <= 0.60f &&
+                                               cur_v0 >= 0.35f && cur_v1 <= 0.80f);
+                        if (!interior) continue;
+                        fg16_interior_pixels++;
+                        for (int c = 0; c < 3; ++c) {
+                            if (abs((int)out_cpu[i * 4 + c] -
+                                    (int)old_cpu[i * 4 + c]) > 1) {
+                                fg16_mismatches++;
+                                break;
+                            }
+                        }
+                    } else {
+                        if (out_cpu[i * 4 + 0] > 195 && out_cpu[i * 4 + 1] < 60 &&
+                            out_cpu[i * 4 + 2] < 60) {
+                            bg16_leaks++;
+                        }
+                        const float u16 = ((float)x + 0.5f) / (float)W;
+                        const float v16 = ((float)y + 0.5f) / (float)H;
+                        const bool far_from_char =
+                            (u16 + 0.08f < 0.40f || u16 > 0.68f ||
+                             v16 + 0.05f < 0.35f || v16 > 0.88f);
+                        if (far_from_char) {
+                            for (int c = 0; c < 3; ++c) {
+                                const double d = (double)out_cpu[i * 4 + c] -
+                                                 (double)gt_cpu[i * 4 + c];
+                                bg16_mse += d * d;
+                                bg16_cnt++;
+                            }
+                        }
+                    }
+                }
+            }
+            const double bg16_psnr = bg16_cnt
+                ? 10.0 * log10((255.0 * 255.0) / (bg16_mse / (double)bg16_cnt))
+                : 99.0;
+            printf("  [v0.9 Auto Foreground-Lock Zero-Shake Warp @ 1080p] auto_cutoff=%.4f m | gpu=%.3f ms | fg_interior_mismatches=%zu/%zu | bg_char_leaks=%zu | bg_PSNR=%.2f dB\n",
+                   auto_cut16, auto_gpu_ms, fg16_mismatches,
+                   fg16_interior_pixels, bg16_leaks, bg16_psnr);
+            if (!(auto_cut16 >= 2.1f && auto_cut16 <= 3.5f) ||
+                fg16_mismatches != 0 || fg16_interior_pixels < 50000 ||
+                bg16_leaks != 0 || !(bg16_psnr > 44.0)) {
+                fprintf(stderr, "FAIL: v0.9 auto foreground-lock warp failed (cut=%.4f mis=%zu/%zu leaks=%zu psnr=%.2f)\n",
+                        auto_cut16, fg16_mismatches, fg16_interior_pixels,
+                        bg16_leaks, bg16_psnr);
+                return 19;
+            }
+            tex_mv16 = nil;
+            tex_md16 = nil;
+            free(mv16_cpu);
+            free(md16_cpu);
+        }
+
         metal_reflex_destroy(ctx);
         free(old_cpu);
         free(gt_cpu);

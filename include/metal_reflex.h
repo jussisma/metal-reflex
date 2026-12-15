@@ -55,6 +55,12 @@ typedef struct MetalReflexWarpParams {
     // view_z <= foreground_lock_depth_m (e.g. a 3rd-person avatar or 1st-person
     // viewmodel) remain 100% screen-anchored while the background warps cleanly.
     float foreground_lock_depth_m;
+
+    // --- v0.9 extensions (zero-initialise for legacy behaviour) ---
+    // When true, foreground_lock_depth_m <= 0 and depth_in != NULL, the encoder
+    // automatically pulls the latest GPU-estimated foreground cutoff from the MV
+    // estimator and decodes it with this frame's near/far/depth encoding.
+    bool auto_foreground_lock;
 } MetalReflexWarpParams;
 
 typedef struct MetalReflexStats {

@@ -118,7 +118,7 @@ kernel void reflex_frame_warp(
         fg_alpha = (float)fg_taps / 9.0f;
         if (fg_alpha >= 0.99999f) {
             // Deep foreground interior: 100% screen-anchored bit-exact fast path.
-            float3 locked_rgb = color_in.sample(lin, uv).rgb;
+            half3 locked_rgb = half3(color_in.sample(lin, uv).rgb);
             if (u.has_ui != 0u && gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
                 const float4 ui = ui_tex.read(gid);
                 if (ui.a >= 0.999999f) {
@@ -126,10 +126,11 @@ kernel void reflex_frame_warp(
                     return;
                 }
                 if (ui.a > 0.0f) {
-                    locked_rgb = ui.rgb * ui.a + locked_rgb * (1.0f - ui.a);
+                    const half ui_a = half(ui.a);
+                    locked_rgb = half3(ui.rgb) * ui_a + locked_rgb * (1.0h - ui_a);
                 }
             }
-            color_out.write(float4(locked_rgb, 1.0f), gid);
+            color_out.write(float4(float3(locked_rgb), 1.0f), gid);
             return;
         }
         if (fg_taps > 0) {
@@ -357,17 +358,17 @@ kernel void reflex_frame_warp(
         const float blur_px = clamp(1.5f + oob_dist * float(u.width) * 0.25f, 1.5f, 8.0f);
         const float2 step = inv_size * blur_px;
 
-        float4 acc = color_in.sample(mir, old_uv) * 0.30f;
-        acc += color_in.sample(mir, old_uv + float2(step.x, 0.0f)) * 0.14f;
-        acc += color_in.sample(mir, old_uv - float2(step.x, 0.0f)) * 0.14f;
-        acc += color_in.sample(mir, old_uv + float2(0.0f, step.y)) * 0.14f;
-        acc += color_in.sample(mir, old_uv - float2(0.0f, step.y)) * 0.14f;
-        acc += color_in.sample(mir, old_uv + float2(step.x, step.y) * 0.7f) * 0.07f;
-        acc += color_in.sample(mir, old_uv - float2(step.x, step.y) * 0.7f) * 0.07f;
+        half3 acc = half3(color_in.sample(mir, old_uv).rgb) * 0.30h;
+        acc += half3(color_in.sample(mir, old_uv + float2(step.x, 0.0f)).rgb) * 0.14h;
+        acc += half3(color_in.sample(mir, old_uv - float2(step.x, 0.0f)).rgb) * 0.14h;
+        acc += half3(color_in.sample(mir, old_uv + float2(0.0f, step.y)).rgb) * 0.14h;
+        acc += half3(color_in.sample(mir, old_uv - float2(0.0f, step.y)).rgb) * 0.14h;
+        acc += half3(color_in.sample(mir, old_uv + float2(step.x, step.y) * 0.7f).rgb) * 0.07h;
+        acc += half3(color_in.sample(mir, old_uv - float2(step.x, step.y) * 0.7f).rgb) * 0.07h;
 
         // Subtle vignette darkening only at deeper OOB excursions so edges stay unobtrusive.
         const float feather = 1.0f - saturate(oob_dist * 4.0f) * 0.12f;
-        c = float4(acc.rgb * feather, 1.0f);
+        c = float4(float3(acc * half(feather)), 1.0f);
     }
 
     float3 rgb = c.rgb;
@@ -386,7 +387,9 @@ kernel void reflex_frame_warp(
                 return;
             }
             if (ui.a > 0.0f) {
-                rgb = ui.rgb * ui.a + rgb * (1.0f - ui.a);
+                const half ui_a = half(ui.a);
+                const half3 blended = half3(ui.rgb) * ui_a + half3(rgb) * (1.0h - ui_a);
+                rgb = float3(blended);
             }
         }
     }

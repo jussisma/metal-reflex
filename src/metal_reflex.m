@@ -69,6 +69,10 @@ typedef struct ReflexMvResult {
 _Static_assert(sizeof(ReflexMvUniforms) == 48, "MV estimator uniform layout must match MSL");
 _Static_assert(sizeof(ReflexMvResult) == 40, "MV estimator result layout must match MSL");
 
+static float reflex_decode_depth_ndc_host(
+    float d, float n, float f, bool reversed
+);
+
 #define REFLEX_WINDOW METAL_REFLEX_ROLLING_WINDOW
 #define REFLEX_LATENCY_WINDOW METAL_REFLEX_LATENCY_WINDOW
 #define REFLEX_INPUT_RING 512
@@ -692,9 +696,28 @@ bool metal_reflex_encode_frame_warp_ex(
         }
         if (eff_zoom > 1.25f) eff_zoom = 1.25f;
         u.inv_zoom = 1.0f / eff_zoom;
-        u.fg_lock_depth_m = (use_depth && isfinite(params->foreground_lock_depth_m) && params->foreground_lock_depth_m > 0.0f)
-            ? params->foreground_lock_depth_m
-            : 0.0f;
+        float fg_lock_depth_m = 0.0f;
+        if (use_depth && isfinite(params->foreground_lock_depth_m) &&
+            params->foreground_lock_depth_m > 0.0f) {
+            fg_lock_depth_m = params->foreground_lock_depth_m;
+        } else if (use_depth && params->auto_foreground_lock) {
+            // v0.9 zero-readback automatic foreground lock: decode the latest
+            // GPU MV-estimator suggestion with this frame's exact depth planes.
+            pthread_mutex_lock(&ctx->lock);
+            const float suggested_ndc = ctx->suggested_fg_lock_ndc;
+            pthread_mutex_unlock(&ctx->lock);
+            if (isfinite(suggested_ndc) && suggested_ndc > 0.0f) {
+                float z = reflex_decode_depth_ndc_host(
+                    suggested_ndc, params->near_plane, params->far_plane,
+                    params->depth_reversed_z);
+                if (isfinite(z) && z > 0.0f) {
+                    if (z < 1.5f) z = 1.5f;
+                    if (z > 8.0f) z = 8.0f;
+                    fg_lock_depth_m = z;
+                }
+            }
+        }
+        u.fg_lock_depth_m = fg_lock_depth_m;
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx->pso_warp];

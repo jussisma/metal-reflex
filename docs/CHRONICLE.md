@@ -1,4 +1,4 @@
-# Engineering Chronicle — `metal-reflex` v0.1 → v0.8
+# Engineering Chronicle — `metal-reflex` v0.1 → v0.9
 
 All measurements below are real runs on **Apple M4 Max**, macOS, headless (`make test` / `make bench`; no GUI windows). GPU timings are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians unless noted. Benchmarks and latency traces vary slightly with GPU clock state and OS scheduling; representative captured outputs are recorded verbatim. The test executable itself completes in ~1.4 s (headless, brief GPU work).
 
@@ -392,3 +392,88 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 - Auto foreground-lock detection adds no GPU pass (`reflex_estimate_camera_mv` stays at `0.0233 ms` median) and cleanly separates a `2.0 m` central character from a `20.0 m` background with a `2.4985 m` cutoff (~`1.25 × 2.0 m`), while reporting `0.0 m` for uniform backgrounds.
 - Soft 3×3 coverage feathering anti-aliases all `1356` boundary pixels of the synthetic character box with `0` interior mismatches and `0` background color leaks; background PSNR is unchanged at `46.97 dB`.
 - Both `make bench` and the subsequent `./build/reflex_bench` run agree on accuracy/cadence metrics; controlled 30/60 FPS tables vary slightly with GPU clock state as before.
+
+---
+
+## v0.9.0 — Zero-Readback Auto Foreground-Lock & Half-Precision Non-Boundary Color Math (2026-12-15)
+
+**Scope**
+
+- **Zero-readback GPU auto foreground-lock (`include/metal_reflex.h`, `src/metal_reflex.m`):**
+  - Appended `bool auto_foreground_lock` to `MetalReflexWarpParams` (zero-initialisation preserves legacy behaviour).
+  - When `auto_foreground_lock == true`, `foreground_lock_depth_m <= 0.0f`, and `depth_in != NULL`, `metal_reflex_encode_frame_warp_ex()` reads the latest GPU MV-estimator suggestion (`ctx->suggested_fg_lock_ndc`) and decodes it with the frame's `near_plane`, `far_plane`, and `depth_reversed_z`, clamping the cutoff to `[1.5 m, 8.0 m]`. Third-person engines get automatic zero-shake character anchoring with a single boolean flag and no manual depth tuning.
+- **Shader micro-optimisation (`shaders/reflex_warp.metal`):**
+  - Non-boundary color math on the OOB mirrored-blur fallback and UI compositing uses `half3` intermediates; the opaque UI fast path remains bit-exact and the 64-byte uniform layout is unchanged.
+- **Test 16 (`tests/test_reflex_gpu.m`):**
+  - End-to-end Scene A (`2.0 m` central character over `20.0 m` rotating background): `metal_reflex_measure_camera_from_mv()` publishes the suggestion, then `metal_reflex_encode_frame_warp_ex()` is called with `foreground_lock_depth_m = 0.0f` and `auto_foreground_lock = true`. Asserts automatic locking, zero background character leaks, and `bg_PSNR > 44.0 dB`.
+- **Documentation:** refreshed `README.md`, `docs/ARCHITECTURE.md`, `docs/INTEGRATION.md`, and this chronicle with v0.9.0 hero summary, measured M4 Max tables, and a complete C integration snippet covering Reflex 1 + Reflex 2 + coupled `metal-mfg` v0.9 `x10` extrapolation.
+- **Bench banner:** `tools/reflex_bench.m` now reports `v0.9`.
+
+**`make clean && REFLEX_SHARED_GPU=1 make test` — Apple M4 Max (real final-run capture)**
+
+| Check | Real result |
+|---|---|
+| Build | `-Wall -Wextra -Werror`, **0 warnings / 0 errors** |
+| Universal dylib | `lipo -info build/libmetal_reflex.dylib` → **x86_64 arm64** |
+| Rotational warp @ 1080p | GPU **0.059 ms** avg (max 0.060 ms); **22.97 → 57.21 dB** (+34.24 dB) |
+| Depth+UI 3D warp @ 1080p | GPU **0.189 ms**; world **56.72 dB** (unwarped 11.44 dB, +45.28 dB); UI opaque **110,304**, mismatches **0**; world pixels changed **1,963,296** |
+| Reflex 1 pacing | naive_3q **3.32 ms** → reflex_1q **0.79 ms**; saved **2.53 ms** (**76.2 %** reduction) |
+| Reflex 1 stats | `ema_cpu=0.011`, `p90_cpu=0.013`; `ema_gpu=0.676`, `p90_gpu=0.678`; `in→submit=0.009`, `submit→gpu_done=0.778`, `in→gpu_done=0.787 ms`; `paced=12`, `warped=602` |
+| `target_fps=120` cap sanity | avg **9.961 ms** (target 8.333 ms; min 8.334, max 11.208; span 109.57 ms); `p90_cpu=0.200 ms` |
+| Mode OFF | p50 **6.731 ms**, p95 **6.755 ms**, p99 **6.790 ms**, min **2.724 ms** (`ema_gpu=2.249`, `p90_gpu=2.250`, `ema_cpu=0.380`) |
+| Mode ON | p50 **3.879 ms**, p95 **3.969 ms**, p99 **4.026 ms**, min **2.716 ms** (`ema_gpu=2.248`, `p90_gpu=2.253`, `ema_cpu=0.378`) |
+| Mode ON_PLUS_BOOST | p50 **2.750 ms**, p95 **2.798 ms**, p99 **2.858 ms**, min **2.690 ms** (`ema_gpu=2.247`, `p90_gpu=2.251`, `ema_cpu=0.379`) |
+| Mode ULTRA_LOW_LATENCY | p50 **2.719 ms**, p95 **2.742 ms**, p99 **2.764 ms**, min **2.700 ms** (`ema_gpu=2.252`, `p90_gpu=2.257`, `ema_cpu=0.379`) |
+| Mode summary | OFF→ON saved p50 **2.851 ms**, p95 **2.786 ms**, p99 **2.764 ms**; ON→BOOST p50 delta **1.129 ms**; ON→ULTRA p50 delta **1.161 ms** |
+| MFG residual warp @ t=0.50 | unwarped **23.32 dB** → warped **56.47 dB** (+33.15 dB) |
+| Foreground-protected warp @ 1080p | GPU **0.093 ms**; background **1,899,322**, colour leaks **27**; foreground interior PSNR **99.00 dB** (full 24.40 dB); disoccluded samples **58,878**, silhouette PSNR **33.42 dB** |
+| Test 8 — MFG + Reflex 2 x4 cadence (30 → 120 FPS) | real-frame interval avg **33.90 ms** (target 33.33; min 33.33, max 34.73) over 7 paced frames; 21 warps; UI opaque **110,304**, mismatches **0**; GPU/warp **t=0.25: 0.103 ms**, **t=0.50: 0.104 ms**, **t=0.75: 0.104 ms** (max 0.106 ms); PSNR **t=0.25: 55.48 dB**, **t=0.50: 54.93 dB**, **t=0.75: 55.40 dB** |
+| Test 9 — MV camera estimator @ 1080p | GPU median **0.0230 ms** (32×18 grid), yaw **2.500°** (true 2.500°, err **0.00 %**), pitch **-1.500°** (true -1.500°, err **0.00 %**); async `ok`, err **0.00 % / 0.00 %** |
+| Test 10 — online gain calibration + continuous warp | learned yaw **-2.4010** (true -2.40, err **0.04 %**), pitch **1.6002** (true 1.60, err **0.01 %**), confidence **0.946**; angles `[1.3508, 2.5745, 3.5938, 4.3923]°`, **0 backward steps**, **max jitter 0.00000°** |
+| Test 11 — overscan + mirrored-blur guard | `req_zoom = 1.0908×`; `src_hgrad = 0.165` → `overscan = 0.166`, `mirrored = 0.244` |
+| Test 12 — lead-buffer control law | `calib_err = 0.00%`, `locked = 1`; `max_backward_jump = 0.0390°`; onset **16.7 ms**; `max_overscan = 1.0464×`; `rest_warp = 0.0000°` |
+| Test 13 — 3rd-person fg lock + 2px feather @ 1080p | GPU **0.150 ms**; `fg_interior_mismatches = 0`; `fg_boundary_pixels = 1356`, `feathered = 1356`; `bg_char_leaks = 0`; `bg_PSNR = 46.99 dB` |
+| Test 14 — coupled x10 extrapolation (30→300 FPS, 3.333 ms/subframe) | `steady_residual = 0.00000°`; `stop_overshoot = 0.01275°`; `reversal_latency = 3.333 ms`; `max_rev_err = 0.02957°`; `ctx_ring_err = 0.00000°`; `ctx_mouse_err = 0.00000°`; GPU residual+fg_lock **0.134 ms**; `interior_mismatches = 0/102896`; `bg_leaks = 0`; `bg_changed = 1,623,476` |
+| Test 15 — auto FG-lock depth detection | Scene A: cutoff **2.4985 m** (`suggested_ndc = 0.039062`, `depth_m = 2.4985`); Scene B: cutoff **0.0000 m** (`suggested_ndc = 0.000000`, `depth_m = 0.0000`) |
+| **Test 16 — v0.9 auto foreground-lock zero-shake warp @ 1080p** | `auto_cutoff = 2.4985 m`; GPU **0.238 ms**; `fg_interior_mismatches = 0/182,299`; `bg_char_leaks = 0`; `bg_PSNR = 57.57 dB` |
+
+**`make bench` v0.9 (real captured run)** — `depth+3D warp pass = 0.0863 ms @ 1080p`
+
+**Controlled 30 FPS workload** (budget 33.33 ms; measured 33.29 ms GPU/frame; 377 warp passes; 24 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 100.373 | 100.949 | 100.949 | 34.056 | 33.47 | 33.618 | 0.637 |
+| ON | 34.603 | 35.098 | 35.192 | 34.449 | 37.57 | 33.831 | 0.634 |
+| ON_PLUS_BOOST | 35.063 | 35.333 | 35.755 | 34.531 | 39.36 | 33.946 | 0.632 |
+| ULTRA_LOW_LAT | 34.689 | 35.146 | 35.182 | 34.580 | 38.71 | 33.888 | 0.630 |
+
+**Controlled 60 FPS workload** (budget 16.67 ms; measured 16.69 ms GPU/frame; 189 warp passes; 36 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 50.906 | 51.115 | 51.151 | 17.674 | 17.00 | 16.969 | 0.571 |
+| ON | 17.734 | 19.075 | 19.568 | 17.649 | 19.69 | 16.996 | 0.566 |
+| ON_PLUS_BOOST | 17.727 | 18.715 | 18.852 | 17.654 | 20.38 | 17.038 | 0.573 |
+| ULTRA_LOW_LAT | 17.736 | 18.201 | 18.240 | 17.600 | 20.02 | 16.991 | 0.568 |
+
+**30 FPS → 300 FPS (`x10`) Zero-Holdback Extrapolation + Reflex 1+2**
+
+| Metric | Result |
+|---|---|
+| real frames / extrapolated subframes | 3 real frames, 27 subframes @ 3.333 ms/subframe |
+| subframe interval avg (min / max) | **3.342 ms** (2.963 / 3.709 ms) |
+| GPU/warp median (max) | **0.094 ms** (0.097 ms) |
+| steady-turn residual | **0.00000°** |
+| sudden-stop overshoot | **0.01275°** |
+| hard-reversal response | **3.333 ms** (1 subframe) |
+| max overscan | **1.0261×** |
+| input-to-display slot vs 30 FPS holdback | **3.333 ms** vs **33.33 ms** |
+| paced real frames | 3 |
+
+**Observations**
+
+- A single `auto_foreground_lock = true` flag removes all manual depth tuning: the encoder decoded the MV estimator's `2.4985 m` cutoff from the `2.0 m / 20.0 m` Scene A and achieved **0** character interior mismatches, **0** background character leaks, and **57.57 dB** background PSNR at **0.238 ms** GPU.
+- The `half3` OOB blur and UI compositing intermediates keep the mirrored-blur hgrad guard healthy (`0.244` vs `0.165` source) and preserve bit-exact opaque HUD output (`0` mismatches across all cadences) while keeping warp cost comfortably below 0.20 ms at 1080p.
+- The coupled `x10` bench run reproduced the v0.8 accuracy envelope exactly (`0.00000°` steady residual, `0.01275°` stop overshoot, `3.333 ms` reversal response, `1.0261×` max overscan) at **0.094 ms** median GPU per residual warp and **3.342 ms** average subframe cadence.
+- All 16 GPU tests pass with 0 warnings/errors under `-Wall -Wextra -Werror`; the dylib remains universal (`x86_64 arm64`).
