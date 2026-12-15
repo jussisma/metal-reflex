@@ -102,9 +102,12 @@ kernel void reflex_frame_warp(
     bool fg_blend_active = false;
     float fg_alpha = 0.0f;
     float3 fg_rgb = float3(0.0f);
+    const float inv_zoom = (u.inv_zoom > 0.5f && u.inv_zoom < 1.0f) ? u.inv_zoom : 1.0f;
+    const float2 uv_zoomed = (uv - 0.5f) * inv_zoom + 0.5f;
+
     if (fg_lock_on) {
         const int2 fdp = clamp(
-            int2(floor(uv * float2((float)ddims.x, (float)ddims.y))),
+            int2(floor(uv_zoomed * float2((float)ddims.x, (float)ddims.y))),
             int2(0, 0), ddims - 1);
         int fg_taps = 0;
         for (int oy = -1; oy <= 1; ++oy) {
@@ -117,8 +120,9 @@ kernel void reflex_frame_warp(
         }
         fg_alpha = (float)fg_taps / 9.0f;
         if (fg_alpha >= 0.99999f) {
-            // Deep foreground interior: 100% screen-anchored bit-exact fast path.
-            half3 locked_rgb = half3(color_in.sample(lin, uv).rgb);
+            // Deep foreground interior: 100% screen-anchored at matching inv_zoom
+            // so foreground and background never exhibit a zoom-scale seam.
+            half3 locked_rgb = half3(color_in.sample(lin, uv_zoomed).rgb);
             if (u.has_ui != 0u && gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
                 const float4 ui = ui_tex.read(gid);
                 if (ui.a >= 0.999999f) {
@@ -160,7 +164,6 @@ kernel void reflex_frame_warp(
 
     // v0.6 dynamic overscan zoom: scale NDC rays slightly inward around optical
     // center so rotated rays remain strictly inside [0, 1]^2 (zero OOB streaks).
-    const float inv_zoom = (u.inv_zoom > 0.5f && u.inv_zoom < 1.0f) ? u.inv_zoom : 1.0f;
     ndc *= inv_zoom;
 
     // Ray in new camera space (+z forward)
