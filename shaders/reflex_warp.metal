@@ -316,3 +316,248 @@ kernel void reflex_frame_warp(
 
     color_out.write(float4(rgb, 1.0f), gid);
 }
+
+// ---------------------------------------------------------------------------
+// v0.5: GPU camera-motion estimator from engine motion vectors.
+//
+// Grid is fixed at 32x18 = 576 samples (single 576-thread threadgroup so all
+// samples share threadgroup memory for robust trimming). mv_tex stores
+// (previous_uv - current_uv) in raw units; multiplying by mv_scale_x/y yields
+// UV shift. The kernel writes the trimmed mean screen-space UV shift
+// (mean_du, mean_dv) AND the FOV-exact per-sample rotation mean (robust for wide
+// FOV and arbitrary occluder subsets). Near foreground depths are rejected when
+// a depth texture is supplied.
+// ---------------------------------------------------------------------------
+#define REFLEX_MV_MAX_SAMPLES 576u
+
+struct ReflexMvUniforms {
+    uint width;
+    uint height;
+    uint grid_cols;
+    uint grid_rows;
+    float mv_scale_x;
+    float mv_scale_y;
+    float fov_y_rad;
+    float aspect;
+    uint has_depth;
+    uint depth_reversed_z;
+    uint pad0;
+    uint pad1;
+};
+
+struct ReflexMvResult {
+    float mean_du;
+    float mean_dv;
+    float mean_yaw_rad;
+    float mean_pitch_rad;
+    float valid_fraction;
+    uint valid_count;
+    uint total_count;
+    uint pad0;
+};
+
+static inline float reflex_wrap_pi(float a) {
+    return a - 6.28318530718f * floor((a + 3.14159265359f) / 6.28318530718f);
+}
+
+static inline void reflex_reduce_f4_tg(
+    threadgroup float4 *a,
+    uint tid,
+    uint n
+) {
+    for (uint stride = 1u; stride < n; stride <<= 1) {
+        if ((tid & ((stride << 1) - 1u)) == 0u && tid + stride < n) {
+            a[tid] = a[tid] + a[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+static inline void reflex_reduce_f1_tg(
+    threadgroup float *a,
+    uint tid,
+    uint n
+) {
+    for (uint stride = 1u; stride < n; stride <<= 1) {
+        if ((tid & ((stride << 1) - 1u)) == 0u && tid + stride < n) {
+            a[tid] = a[tid] + a[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void reflex_estimate_camera_mv(
+    texture2d<float, access::read> mv_tex [[texture(0)]],
+    texture2d<float, access::read> depth_tex [[texture(1)]],
+    constant ReflexMvUniforms &u [[buffer(0)]],
+    device ReflexMvResult *out [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    threadgroup float2 s_mv[REFLEX_MV_MAX_SAMPLES];
+    threadgroup float2 s_ang[REFLEX_MV_MAX_SAMPLES];
+    // Nearness >= 0 for valid samples; negative marks an invalid sample.
+    threadgroup float s_nearness[REFLEX_MV_MAX_SAMPLES];
+    threadgroup float4 s_red[REFLEX_MV_MAX_SAMPLES];
+    threadgroup float s_red1[REFLEX_MV_MAX_SAMPLES];
+    threadgroup atomic_uint s_hist[256];
+    threadgroup float s_params[4];
+
+    const uint total = u.grid_cols * u.grid_rows;
+    const uint tid = gid.y * u.grid_cols + gid.x;
+    if (tid < 256u) {
+        atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float2 uv = (float2(gid) + 0.5f) /
+                      float2((float)u.grid_cols, (float)u.grid_rows);
+    const int mw = (int)u.width;
+    const int mh = (int)u.height;
+    int2 mp = int2(floor(uv * float2((float)mw, (float)mh)));
+    mp = clamp(mp, int2(0, 0), int2(mw - 1, mh - 1));
+    const float2 raw = mv_tex.read(uint2(mp)).xy;
+    const float2 mv = raw * float2(u.mv_scale_x, u.mv_scale_y);
+
+    float nearness = 0.5f;
+    bool depth_ok = true;
+    if (u.has_depth != 0u) {
+        const int dw = (int)depth_tex.get_width();
+        const int dh = (int)depth_tex.get_height();
+        int2 dp = int2(floor(uv * float2((float)dw, (float)dh)));
+        dp = clamp(dp, int2(0, 0), int2(dw - 1, dh - 1));
+        const float d = depth_tex.read(uint2(dp)).r;
+        depth_ok = isfinite(d);
+        nearness = (u.depth_reversed_z != 0u) ? d : (1.0f - d);
+        if (depth_ok) {
+            const uint bin = (uint)clamp((int)floor(nearness * 256.0f), 0, 255);
+            atomic_fetch_add_explicit(&s_hist[bin], 1u, memory_order_relaxed);
+        }
+    }
+
+    // Per-sample exact rotation from this pixel's screen ray to its old ray.
+    const float tan_y = tan(u.fov_y_rad * 0.5f);
+    const float tan_x = tan_y * u.aspect;
+    const float2 cur_uv = uv;
+    const float2 old_uv = cur_uv + mv;
+    const float2 ndc_cur = cur_uv * 2.0f - 1.0f;
+    const float2 ndc_old = old_uv * 2.0f - 1.0f;
+    const float3 r = normalize(float3(ndc_cur.x * tan_x, ndc_cur.y * tan_y, 1.0f));
+    const float3 d = normalize(float3(ndc_old.x * tan_x, ndc_old.y * tan_y, 1.0f));
+
+    const float R = sqrt(r.y * r.y + r.z * r.z);
+    const float dy_clamped = clamp(d.y, -R, R);
+    const float pitch = acos(dy_clamped / max(R, 1e-6f)) - atan2(r.z, r.y);
+    const float sp = sin(pitch);
+    const float cp = cos(pitch);
+    const float rpz = sp * r.y + cp * r.z;
+    const float yaw = reflex_wrap_pi(atan2(rpz, r.x) - atan2(d.z, d.x));
+
+    const bool valid_base = isfinite(mv.x) && isfinite(mv.y) &&
+                            isfinite(yaw) && isfinite(pitch) && depth_ok;
+    s_mv[tid] = mv;
+    s_ang[tid] = float2(yaw, pitch);
+    s_nearness[tid] = valid_base ? nearness : -1.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float depth_threshold = 1.0e30f;
+        if (u.has_depth != 0u) {
+            uint depth_count = 0u;
+            for (uint b = 0u; b < 256u; ++b) {
+                depth_count += atomic_load_explicit(&s_hist[b], memory_order_relaxed);
+            }
+            if (depth_count > 0u) {
+                const uint target = (depth_count + 1u) / 2u;
+                uint cum = 0u;
+                uint median_bin = 0u;
+                for (uint b = 0u; b < 256u; ++b) {
+                    cum += atomic_load_explicit(&s_hist[b], memory_order_relaxed);
+                    if (cum >= target) {
+                        median_bin = b;
+                        break;
+                    }
+                }
+                const float median = ((float)median_bin + 0.5f) / 256.0f;
+                depth_threshold = median + fmax(0.25f * fabs(median), 0.0015f);
+            }
+        }
+        s_params[0] = depth_threshold;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float depth_threshold = s_params[0];
+
+    // Pass 1: mean/variance of depth-filtered samples (parallel reduction).
+    const bool base_valid = s_nearness[tid] >= 0.0f &&
+                            (!u.has_depth || s_nearness[tid] <= depth_threshold);
+    s_red[tid] = base_valid
+        ? float4(mv.x, mv.y, mv.x * mv.x, mv.y * mv.y)
+        : float4(0.0f);
+    s_red1[tid] = base_valid ? 1.0f : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    reflex_reduce_f4_tg(s_red, tid, total);
+    reflex_reduce_f1_tg(s_red1, tid, total);
+
+    if (tid == 0u) {
+        const float4 sums = s_red[0];
+        const uint base_count = (uint)round(s_red1[0]);
+        if (base_count > 0u) {
+            const float inv_base = 1.0f / (float)base_count;
+            const float base_u = sums.x * inv_base;
+            const float base_v = sums.y * inv_base;
+            const float var_u = fmax(sums.z * inv_base - base_u * base_u, 0.0f);
+            const float var_v = fmax(sums.w * inv_base - base_v * base_v, 0.0f);
+            s_params[0] = base_u;
+            s_params[1] = base_v;
+            s_params[2] = fmax(2.5f * sqrt(var_u), 2.0e-5f);
+            s_params[3] = fmax(2.5f * sqrt(var_v), 2.0e-5f);
+        } else {
+            s_params[0] = 0.0f;
+            s_params[1] = 0.0f;
+            s_params[2] = -1.0f;
+            s_params[3] = -1.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float base_u = s_params[0];
+    const float base_v = s_params[1];
+    const float thresh_u = s_params[2];
+    const float thresh_v = s_params[3];
+
+    // Pass 2: sigma-clipped trimmed mean of UV shift and exact angles.
+    const bool keep = base_valid && thresh_u >= 0.0f &&
+                      fabs(mv.x - base_u) <= thresh_u &&
+                      fabs(mv.y - base_v) <= thresh_v;
+    const float2 ang = s_ang[tid];
+    s_red[tid] = keep ? float4(mv.x, mv.y, ang.x, ang.y) : float4(0.0f);
+    s_red1[tid] = keep ? 1.0f : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    reflex_reduce_f4_tg(s_red, tid, total);
+    reflex_reduce_f1_tg(s_red1, tid, total);
+
+    if (tid == 0u) {
+        const float4 sums = s_red[0];
+        const uint kept = (uint)round(s_red1[0]);
+        float out_du = base_u;
+        float out_dv = base_v;
+        float out_yaw = 0.0f;
+        float out_pitch = 0.0f;
+        uint out_count = 0u;
+        if (kept > 0u) {
+            const float inv_k = 1.0f / (float)kept;
+            out_du = sums.x * inv_k;
+            out_dv = sums.y * inv_k;
+            out_yaw = sums.z * inv_k;
+            out_pitch = sums.w * inv_k;
+            out_count = kept;
+        }
+        out->mean_du = out_du;
+        out->mean_dv = out_dv;
+        out->mean_yaw_rad = out_yaw;
+        out->mean_pitch_rad = out_pitch;
+        out->valid_fraction = (total > 0u) ? ((float)out_count / (float)total) : 0.0f;
+        out->valid_count = out_count;
+        out->total_count = total;
+        out->pad0 = 0u;
+    }
+}

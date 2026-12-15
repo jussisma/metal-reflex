@@ -38,13 +38,61 @@ typedef struct ReflexWarpUniforms {
 
 _Static_assert(sizeof(ReflexWarpUniforms) == 64, "shader uniform layout must stay 64 bytes");
 
+typedef struct ReflexMvUniforms {
+    uint32_t width;
+    uint32_t height;
+    uint32_t grid_cols;
+    uint32_t grid_rows;
+    float mv_scale_x;
+    float mv_scale_y;
+    float fov_y_rad;
+    float aspect;
+    uint32_t has_depth;
+    uint32_t depth_reversed_z;
+    uint32_t pad0;
+    uint32_t pad1;
+} ReflexMvUniforms;
+
+typedef struct ReflexMvResult {
+    float mean_du;
+    float mean_dv;
+    float mean_yaw_rad;
+    float mean_pitch_rad;
+    float valid_fraction;
+    uint32_t valid_count;
+    uint32_t total_count;
+    uint32_t pad0;
+} ReflexMvResult;
+
+_Static_assert(sizeof(ReflexMvUniforms) == 48, "MV estimator uniform layout must match MSL");
+_Static_assert(sizeof(ReflexMvResult) == 32, "MV estimator result layout must match MSL");
+
 #define REFLEX_WINDOW METAL_REFLEX_ROLLING_WINDOW
 #define REFLEX_LATENCY_WINDOW METAL_REFLEX_LATENCY_WINDOW
+#define REFLEX_INPUT_RING 512
+#define REFLEX_MV_RING 8
+#define REFLEX_MV_GRID_COLS 32u
+#define REFLEX_MV_GRID_ROWS 18u
+#define REFLEX_GAIN_DEADZONE 0.08f
+#define REFLEX_GAIN_MIN_ANG_VEL 0.05f
+#define REFLEX_GAIN_MAX_ANG_VEL 20.0f
+#define REFLEX_GAIN_EMA_ALPHA 0.25
+#define REFLEX_MAX_WARP_RAD (3.5 * M_PI / 180.0)
+
+typedef struct ReflexInputSample {
+    double t;
+    float x;
+    float y;
+} ReflexInputSample;
 
 struct MetalReflexContext {
     id<MTLDevice> device;
     id<MTLSharedEvent> gpu_event;
     id<MTLComputePipelineState> pso_warp;
+    id<MTLComputePipelineState> pso_mv;
+    id<MTLBuffer> mv_result_buffers[REFLEX_MV_RING];
+    bool mv_slot_pending[REFLEX_MV_RING];
+    uint32_t mv_ring_head;
     id<MTLTexture> dummy_depth;
     id<MTLTexture> dummy_ui;
     MetalReflexConfig config;
@@ -88,6 +136,24 @@ struct MetalReflexContext {
     double last_input_to_gpu_done_ms;
     uint64_t frames_paced;
     uint64_t frames_warped;
+
+    // v0.5: async observed camera from GPU MV estimator.
+    float observed_yaw_rad;
+    float observed_pitch_rad;
+    uint64_t observed_generation;
+    uint64_t polled_generation;
+
+    // v0.5: online camera-gain auto-calibrator.
+    double learned_gain_yaw;
+    double learned_gain_pitch;
+    double camera_gain_confidence;
+    uint32_t camera_gain_samples_yaw;
+    uint32_t camera_gain_samples_pitch;
+
+    // v0.5: timestamped high-frequency live input ring.
+    ReflexInputSample input_ring[REFLEX_INPUT_RING];
+    uint32_t input_ring_head;
+    uint32_t input_ring_count;
 };
 
 static uint64_t now_ns(void) {
@@ -201,6 +267,7 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
         if (!ev) return NULL;
 
         id<MTLComputePipelineState> pso = nil;
+        id<MTLComputePipelineState> pso_mv = nil;
         id<MTLTexture> dummy_depth = nil;
         id<MTLTexture> dummy_ui = nil;
         if (config->enable_frame_warp) {
@@ -223,6 +290,13 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
                 fprintf(stderr, "[metal-reflex] pipeline error: %s\n", err.localizedDescription.UTF8String);
                 return NULL;
             }
+            id<MTLFunction> fn_mv = [lib newFunctionWithName:@"reflex_estimate_camera_mv"];
+            pso_mv = [device newComputePipelineStateWithFunction:fn_mv error:&err];
+            if (!pso_mv) {
+                fprintf(stderr, "[metal-reflex] MV estimator pipeline error: %s\n",
+                        err.localizedDescription.UTF8String);
+                return NULL;
+            }
             dummy_depth = make_dummy_texture(device, MTLPixelFormatR32Float);
             dummy_ui = make_dummy_texture(device, MTLPixelFormatRGBA8Unorm);
             if (!dummy_depth || !dummy_ui) {
@@ -232,11 +306,25 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
         }
 
         MetalReflexContext *ctx = (MetalReflexContext *)calloc(1, sizeof(MetalReflexContext));
+        if (!ctx) return NULL;
         ctx->device = device;
         ctx->gpu_event = ev;
         ctx->pso_warp = pso;
+        ctx->pso_mv = pso_mv;
         ctx->dummy_depth = dummy_depth;
         ctx->dummy_ui = dummy_ui;
+        if (pso_mv) {
+            for (uint32_t i = 0; i < REFLEX_MV_RING; ++i) {
+                id<MTLBuffer> buf = [device newBufferWithLength:sizeof(ReflexMvResult)
+                                                        options:MTLResourceStorageModeShared];
+                if (!buf) {
+                    fprintf(stderr, "[metal-reflex] failed to allocate MV readback ring\n");
+                    free(ctx);
+                    return NULL;
+                }
+                ctx->mv_result_buffers[i] = buf;
+            }
+        }
         ctx->config = *config;
         if (ctx->config.max_frames_in_flight == 0) ctx->config.max_frames_in_flight = 1;
         if (ctx->config.ema_alpha <= 0.0 || ctx->config.ema_alpha > 1.0) ctx->config.ema_alpha = 0.25;
@@ -255,6 +343,8 @@ void metal_reflex_destroy(MetalReflexContext *ctx) {
     @autoreleasepool {
         pthread_mutex_destroy(&ctx->lock);
         ctx->pso_warp = nil;
+        ctx->pso_mv = nil;
+        for (uint32_t i = 0; i < REFLEX_MV_RING; ++i) ctx->mv_result_buffers[i] = nil;
         ctx->dummy_depth = nil;
         ctx->dummy_ui = nil;
         ctx->gpu_event = nil;
@@ -282,8 +372,14 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
         pthread_mutex_unlock(&ctx->lock);
         return;
     }
-    if (ctx->next_signal >= ctx->config.max_frames_in_flight) {
-        wait_val = ctx->next_signal - ctx->config.max_frames_in_flight + 1;
+    uint32_t max_in_flight = ctx->config.max_frames_in_flight;
+    if (ctx->mode == METAL_REFLEX_MODE_ULTRA_LOW_LATENCY) {
+        // Ultra-low-latency always enforces a single frame in flight.
+        max_in_flight = 1;
+    }
+    if (max_in_flight == 0) max_in_flight = 1;
+    if (ctx->next_signal >= max_in_flight) {
+        wait_val = ctx->next_signal - max_in_flight + 1;
     }
     // Conservative percentile estimate alongside EMA so transient CPU/GPU spikes
     // don't cause under-sleep and micro-stutter.
@@ -301,6 +397,14 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
         if (boost > 1.0) boost = 1.0;
         margin *= (0.45 - 0.35 * boost);
         if (margin < 0.02) margin = 0.02;
+    } else if (ctx->mode == METAL_REFLEX_MODE_ULTRA_LOW_LATENCY) {
+        // Fixed tight 0.35 ms headroom, tightened further during rapid bursts while
+        // p90+EMA estimates keep the GPU overlap precise.
+        double boost = ctx->boost_level;
+        if (boost < 0.0) boost = 0.0;
+        if (boost > 1.0) boost = 1.0;
+        margin = 0.35 * (1.0 - 0.25 * boost);
+        if (margin < 0.18) margin = 0.18;
     }
     if (ctx->config.target_fps > 0.0) {
         period_ms = 1000.0 / ctx->config.target_fps;
@@ -554,7 +658,8 @@ void metal_reflex_set_mode(MetalReflexContext *ctx, MetalReflexMode mode) {
     if (!ctx) return;
     if (mode != METAL_REFLEX_MODE_OFF &&
         mode != METAL_REFLEX_MODE_ON &&
-        mode != METAL_REFLEX_MODE_ON_PLUS_BOOST) {
+        mode != METAL_REFLEX_MODE_ON_PLUS_BOOST &&
+        mode != METAL_REFLEX_MODE_ULTRA_LOW_LATENCY) {
         mode = METAL_REFLEX_MODE_ON;
     }
     pthread_mutex_lock(&ctx->lock);
@@ -625,6 +730,407 @@ bool metal_reflex_compute_mfg_residual_warp(
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v0.5: GPU camera-motion estimator from motion vectors.
+// ---------------------------------------------------------------------------
+static bool encode_mv_kernel(
+    MetalReflexContext *ctx,
+    id<MTLCommandBuffer> cb,
+    id<MTLTexture> mv_tex,
+    id<MTLTexture> optional_depth_tex,
+    id<MTLBuffer> result_buf,
+    uint32_t width,
+    uint32_t height,
+    float mv_scale_x,
+    float mv_scale_y,
+    float fov_y_rad,
+    float aspect,
+    bool depth_reversed_z
+) {
+    if (!ctx || !ctx->pso_mv || !cb || !mv_tex || !result_buf) return false;
+    @autoreleasepool {
+        bool use_depth = (optional_depth_tex != nil) && (ctx->dummy_depth != nil);
+        id<MTLTexture> depth_binding = use_depth ? optional_depth_tex : ctx->dummy_depth;
+        if (!depth_binding) return false;
+
+        uint32_t tex_w = (uint32_t)mv_tex.width;
+        uint32_t tex_h = (uint32_t)mv_tex.height;
+        uint32_t eff_w = width < tex_w ? width : tex_w;
+        uint32_t eff_h = height < tex_h ? height : tex_h;
+        if (eff_w == 0 || eff_h == 0) return false;
+
+        ReflexMvUniforms u;
+        memset(&u, 0, sizeof(u));
+        u.width = eff_w;
+        u.height = eff_h;
+        u.grid_cols = REFLEX_MV_GRID_COLS;
+        u.grid_rows = REFLEX_MV_GRID_ROWS;
+        u.mv_scale_x = mv_scale_x;
+        u.mv_scale_y = mv_scale_y;
+        u.fov_y_rad = fov_y_rad;
+        u.aspect = aspect;
+        u.has_depth = use_depth ? 1u : 0u;
+        u.depth_reversed_z = depth_reversed_z ? 1u : 0u;
+
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx->pso_mv];
+        [enc setTexture:mv_tex atIndex:0];
+        [enc setTexture:depth_binding atIndex:1];
+        [enc setBytes:&u length:sizeof(u) atIndex:0];
+        [enc setBuffer:result_buf offset:0 atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(REFLEX_MV_GRID_COLS, REFLEX_MV_GRID_ROWS, 1)];
+        [enc endEncoding];
+        return true;
+    }
+}
+
+static void mv_result_to_rotation(
+    const ReflexMvResult *r,
+    float fov_y_rad,
+    float aspect,
+    float *out_yaw_rad,
+    float *out_pitch_rad
+) {
+    float tan_y = tanf(fov_y_rad * 0.5f);
+    float tan_x = tan_y * aspect;
+    float yaw = atanf(2.0f * r->mean_du * tan_x);
+    float pitch = atanf(-2.0f * r->mean_dv * tan_y);
+    // The kernel also computes the FOV-exact per-sample rotation mean; use it
+    // when available so wide-FOV scenes and arbitrary occluders remain exact.
+    if (r->valid_count > 0 && isfinite(r->mean_yaw_rad) && isfinite(r->mean_pitch_rad)) {
+        yaw = r->mean_yaw_rad;
+        pitch = r->mean_pitch_rad;
+    }
+    *out_yaw_rad = yaw;
+    *out_pitch_rad = pitch;
+}
+
+static bool mv_inputs_valid(
+    const MetalReflexContext *ctx,
+    void *mtl_command_buffer,
+    void *mv_tex,
+    uint32_t width,
+    uint32_t height,
+    float mv_scale_x,
+    float mv_scale_y,
+    float fov_y_rad,
+    float aspect
+) {
+    if (!ctx || !ctx->pso_mv || !mtl_command_buffer || !mv_tex) return false;
+    if (width == 0 || height == 0) return false;
+    if (!isfinite(mv_scale_x) || !isfinite(mv_scale_y)) return false;
+    if (!isfinite(fov_y_rad) || !(fov_y_rad > 0.0f)) return false;
+    if (!isfinite(aspect) || !(aspect > 0.0f)) return false;
+    return true;
+}
+
+bool metal_reflex_measure_camera_from_mv(
+    MetalReflexContext *ctx,
+    void *mtl_command_buffer,
+    void *mv_tex,
+    void *optional_depth_tex,
+    uint32_t width, uint32_t height,
+    float mv_scale_x, float mv_scale_y,
+    float fov_y_rad, float aspect,
+    bool depth_reversed_z,
+    float *out_yaw_rad,
+    float *out_pitch_rad
+) {
+    if (!out_yaw_rad || !out_pitch_rad) return false;
+    if (!mv_inputs_valid(ctx, mtl_command_buffer, mv_tex, width, height,
+                         mv_scale_x, mv_scale_y, fov_y_rad, aspect)) {
+        return false;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
+        id<MTLTexture> mv = (__bridge id<MTLTexture>)mv_tex;
+        id<MTLTexture> depth = optional_depth_tex
+            ? (__bridge id<MTLTexture>)optional_depth_tex
+            : nil;
+        id<MTLBuffer> result_buf =
+            [ctx->device newBufferWithLength:sizeof(ReflexMvResult)
+                                     options:MTLResourceStorageModeShared];
+        if (!result_buf) return false;
+        if (!encode_mv_kernel(ctx, cb, mv, depth, result_buf, width, height,
+                              mv_scale_x, mv_scale_y, fov_y_rad, aspect,
+                              depth_reversed_z)) {
+            return false;
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) return false;
+        ReflexMvResult r;
+        memset(&r, 0, sizeof(r));
+        memcpy(&r, result_buf.contents, sizeof(r));
+        if (r.total_count == 0) return false;
+        mv_result_to_rotation(&r, fov_y_rad, aspect, out_yaw_rad, out_pitch_rad);
+        return true;
+    }
+}
+
+bool metal_reflex_observe_mv_async(
+    MetalReflexContext *ctx,
+    void *mtl_command_buffer,
+    void *mv_tex,
+    void *optional_depth_tex,
+    uint32_t width, uint32_t height,
+    float mv_scale_x, float mv_scale_y,
+    float fov_y_rad, float aspect,
+    bool depth_reversed_z
+) {
+    if (!mv_inputs_valid(ctx, mtl_command_buffer, mv_tex, width, height,
+                         mv_scale_x, mv_scale_y, fov_y_rad, aspect)) {
+        return false;
+    }
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)mtl_command_buffer;
+        id<MTLTexture> mv = (__bridge id<MTLTexture>)mv_tex;
+        id<MTLTexture> depth = optional_depth_tex
+            ? (__bridge id<MTLTexture>)optional_depth_tex
+            : nil;
+
+        uint32_t slot = REFLEX_MV_RING;
+        id<MTLBuffer> buf = nil;
+        pthread_mutex_lock(&ctx->lock);
+        for (uint32_t k = 0; k < REFLEX_MV_RING; ++k) {
+            uint32_t idx = (ctx->mv_ring_head + k) % REFLEX_MV_RING;
+            if (!ctx->mv_slot_pending[idx] && ctx->mv_result_buffers[idx]) {
+                slot = idx;
+                ctx->mv_slot_pending[idx] = true;
+                ctx->mv_ring_head = (idx + 1u) % REFLEX_MV_RING;
+                buf = ctx->mv_result_buffers[idx];
+                break;
+            }
+        }
+        pthread_mutex_unlock(&ctx->lock);
+        if (slot >= REFLEX_MV_RING || !buf) return false;
+
+        if (!encode_mv_kernel(ctx, cb, mv, depth, buf, width, height,
+                              mv_scale_x, mv_scale_y, fov_y_rad, aspect,
+                              depth_reversed_z)) {
+            pthread_mutex_lock(&ctx->lock);
+            ctx->mv_slot_pending[slot] = false;
+            pthread_mutex_unlock(&ctx->lock);
+            return false;
+        }
+
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            ReflexMvResult r;
+            memset(&r, 0, sizeof(r));
+            memcpy(&r, buf.contents, sizeof(r));
+            bool ok = (completed.status != MTLCommandBufferStatusError) &&
+                      (r.total_count > 0);
+            float yaw = 0.0f, pitch = 0.0f;
+            if (ok) {
+                mv_result_to_rotation(&r, fov_y_rad, aspect, &yaw, &pitch);
+            }
+            pthread_mutex_lock(&ctx->lock);
+            if (ok) {
+                ctx->observed_yaw_rad = yaw;
+                ctx->observed_pitch_rad = pitch;
+                ctx->observed_generation += 1;
+            }
+            ctx->mv_slot_pending[slot] = false;
+            pthread_mutex_unlock(&ctx->lock);
+        }];
+        return true;
+    }
+}
+
+bool metal_reflex_poll_observed_camera(
+    MetalReflexContext *ctx,
+    float *out_yaw_rad,
+    float *out_pitch_rad
+) {
+    if (!ctx || !out_yaw_rad || !out_pitch_rad) return false;
+    pthread_mutex_lock(&ctx->lock);
+    bool fresh = (ctx->observed_generation != ctx->polled_generation);
+    if (fresh) {
+        *out_yaw_rad = ctx->observed_yaw_rad;
+        *out_pitch_rad = ctx->observed_pitch_rad;
+        ctx->polled_generation = ctx->observed_generation;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    return fresh;
+}
+
+// ---------------------------------------------------------------------------
+// v0.5: online camera-gain auto-calibration + continuous late-latch warp.
+// ---------------------------------------------------------------------------
+static bool update_gain_axis(double candidate, double *gain, uint32_t *samples) {
+    if (!isfinite(candidate)) return false;
+    if (*samples == 0) {
+        *gain = candidate;
+        *samples = 1;
+        return true;
+    }
+    const double g = *gain;
+    const double innovation = candidate - g;
+    // Robust coherence gate: reject camera cuts / sensitivity jumps while still
+    // allowing genuine drift. Absolute floor handles near-zero learned gains.
+    const double gate = fmax(0.6 * fabs(g), 0.75);
+    if (fabs(innovation) > gate) return false;
+    *gain = g + REFLEX_GAIN_EMA_ALPHA * innovation;
+    if (*samples < UINT32_MAX) *samples += 1;
+    return true;
+}
+
+void metal_reflex_feed_camera_observation(
+    MetalReflexContext *ctx,
+    float input_x,
+    float input_y,
+    float measured_yaw_rad,
+    float measured_pitch_rad,
+    double frame_dt_s
+) {
+    if (!ctx) return;
+    if (!isfinite(input_x) || !isfinite(input_y) ||
+        !isfinite(measured_yaw_rad) || !isfinite(measured_pitch_rad)) {
+        return;
+    }
+    if (!isfinite(frame_dt_s) || !(frame_dt_s > 0.0)) return;
+
+    bool updated = false;
+    pthread_mutex_lock(&ctx->lock);
+    if (fabsf(input_x) > REFLEX_GAIN_DEADZONE) {
+        const double ang_vel = (double)measured_yaw_rad / frame_dt_s;
+        if (isfinite(ang_vel) &&
+            fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
+            fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
+            const double cand = ang_vel / (double)input_x;
+            if (update_gain_axis(cand, &ctx->learned_gain_yaw,
+                                 &ctx->camera_gain_samples_yaw)) {
+                updated = true;
+            }
+        }
+    }
+    if (fabsf(input_y) > REFLEX_GAIN_DEADZONE) {
+        const double ang_vel = (double)measured_pitch_rad / frame_dt_s;
+        if (isfinite(ang_vel) &&
+            fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
+            fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
+            const double cand = ang_vel / (double)input_y;
+            if (update_gain_axis(cand, &ctx->learned_gain_pitch,
+                                 &ctx->camera_gain_samples_pitch)) {
+                updated = true;
+            }
+        }
+    }
+    if (updated) {
+        ctx->camera_gain_confidence += 0.15 * (1.0 - ctx->camera_gain_confidence);
+        if (ctx->camera_gain_confidence > 1.0) ctx->camera_gain_confidence = 1.0;
+        if (ctx->camera_gain_confidence < 0.0) ctx->camera_gain_confidence = 0.0;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+void metal_reflex_record_live_input(
+    MetalReflexContext *ctx,
+    float input_x,
+    float input_y,
+    double now_s
+) {
+    if (!ctx || !isfinite(input_x) || !isfinite(input_y) || !isfinite(now_s)) return;
+    pthread_mutex_lock(&ctx->lock);
+    if (ctx->input_ring_count > 0) {
+        uint32_t last_idx =
+            (ctx->input_ring_head + REFLEX_INPUT_RING - 1u) % REFLEX_INPUT_RING;
+        if (now_s < ctx->input_ring[last_idx].t) {
+            pthread_mutex_unlock(&ctx->lock);
+            return;
+        }
+    }
+    ctx->input_ring[ctx->input_ring_head].t = now_s;
+    ctx->input_ring[ctx->input_ring_head].x = input_x;
+    ctx->input_ring[ctx->input_ring_head].y = input_y;
+    ctx->input_ring_head = (ctx->input_ring_head + 1u) % REFLEX_INPUT_RING;
+    if (ctx->input_ring_count < REFLEX_INPUT_RING) ctx->input_ring_count += 1;
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static double integrate_input_locked(
+    const MetalReflexContext *ctx,
+    double a,
+    double b,
+    bool x_axis
+) {
+    if (!(b > a) || ctx->input_ring_count == 0) return 0.0;
+    const uint32_t count = ctx->input_ring_count;
+    const uint32_t start =
+        (ctx->input_ring_head + REFLEX_INPUT_RING - count) % REFLEX_INPUT_RING;
+    int active = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t idx = (start + i) % REFLEX_INPUT_RING;
+        if (ctx->input_ring[idx].t <= a) active = (int)i;
+        else break;
+    }
+    uint32_t aidx = (start + (uint32_t)active) % REFLEX_INPUT_RING;
+    double cur_t = a;
+    double cur_val = x_axis ? (double)ctx->input_ring[aidx].x
+                            : (double)ctx->input_ring[aidx].y;
+    double acc = 0.0;
+    for (uint32_t i = (uint32_t)active + 1u; i < count; ++i) {
+        uint32_t idx = (start + i) % REFLEX_INPUT_RING;
+        const double ti = ctx->input_ring[idx].t;
+        if (!(ti > cur_t)) continue;
+        if (ti >= b) break;
+        acc += cur_val * (ti - cur_t);
+        cur_t = ti;
+        cur_val = x_axis ? (double)ctx->input_ring[idx].x
+                         : (double)ctx->input_ring[idx].y;
+    }
+    acc += cur_val * (b - cur_t);
+    return acc;
+}
+
+bool metal_reflex_compute_continuous_warp(
+    MetalReflexContext *ctx,
+    double frame_render_time_s,
+    double present_time_s,
+    uint32_t width, uint32_t height,
+    float fov_y_rad, float aspect,
+    MetalReflexWarpParams *out_params
+) {
+    if (!ctx || !out_params) return false;
+    if (width == 0 || height == 0) return false;
+    if (!isfinite(fov_y_rad) || !(fov_y_rad > 0.0f)) return false;
+    if (!isfinite(aspect) || !(aspect > 0.0f)) return false;
+    if (!isfinite(frame_render_time_s) || !isfinite(present_time_s)) return false;
+
+    memset(out_params, 0, sizeof(*out_params));
+    out_params->width = width;
+    out_params->height = height;
+    out_params->fov_y_rad = fov_y_rad;
+    out_params->aspect = aspect;
+    if (!(present_time_s > frame_render_time_s)) return true;
+
+    pthread_mutex_lock(&ctx->lock);
+    double gain_yaw = (ctx->camera_gain_samples_yaw > 0) ? ctx->learned_gain_yaw : 0.0;
+    double gain_pitch = (ctx->camera_gain_samples_pitch > 0) ? ctx->learned_gain_pitch : 0.0;
+    double confidence = ctx->camera_gain_confidence;
+    double int_x = 0.0, int_y = 0.0;
+    if (gain_yaw != 0.0) {
+        int_x = integrate_input_locked(ctx, frame_render_time_s, present_time_s, true);
+    }
+    if (gain_pitch != 0.0) {
+        int_y = integrate_input_locked(ctx, frame_render_time_s, present_time_s, false);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+
+    if (confidence < 0.0) confidence = 0.0;
+    if (confidence > 1.0) confidence = 1.0;
+
+    const double max_warp = REFLEX_MAX_WARP_RAD;
+    const double raw_yaw = gain_yaw * int_x;
+    const double raw_pitch = gain_pitch * int_y;
+    const double yaw = confidence * max_warp * tanh(raw_yaw / max_warp);
+    const double pitch = confidence * max_warp * tanh(raw_pitch / max_warp);
+    out_params->delta_yaw_rad = (float)yaw;
+    out_params->delta_pitch_rad = (float)pitch;
+    return true;
+}
+
 void metal_reflex_reset_latency_stats(MetalReflexContext *ctx) {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->lock);
@@ -655,5 +1161,8 @@ void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out
     out_stats->p95_latency_ms = mctx->p95_latency_ms;
     out_stats->p99_latency_ms = mctx->p99_latency_ms;
     out_stats->min_latency_ms = mctx->min_latency_ms;
+    out_stats->learned_gain_yaw = (float)mctx->learned_gain_yaw;
+    out_stats->learned_gain_pitch = (float)mctx->learned_gain_pitch;
+    out_stats->camera_gain_confidence = (float)mctx->camera_gain_confidence;
     pthread_mutex_unlock(&mctx->lock);
 }

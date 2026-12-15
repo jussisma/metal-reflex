@@ -15,11 +15,12 @@ typedef struct MetalReflexContext MetalReflexContext;
 // Number of samples in the rolling input-to-photon latency percentile window.
 #define METAL_REFLEX_LATENCY_WINDOW 128
 
-// v0.3 Reflex 1 operating modes.
+// Reflex 1 operating modes.
 typedef enum MetalReflexMode {
     METAL_REFLEX_MODE_OFF = 0,            // No queue cap / no adaptive sleep (caller manages queue)
-    METAL_REFLEX_MODE_ON = 1,             // Default: 1-in-flight cap + adaptive sleep + margin
-    METAL_REFLEX_MODE_ON_PLUS_BOOST = 2   // ON + tighter dynamic safety margin during rapid input bursts
+    METAL_REFLEX_MODE_ON = 1,             // Default: in-flight cap + adaptive sleep + margin
+    METAL_REFLEX_MODE_ON_PLUS_BOOST = 2,  // ON + tighter dynamic safety margin during rapid input bursts
+    METAL_REFLEX_MODE_ULTRA_LOW_LATENCY = 3 // v0.5: forces 1-in-flight, 0.35 ms safety margin, aggressive p90+EMA pacing
 } MetalReflexMode;
 
 typedef struct MetalReflexConfig {
@@ -64,6 +65,11 @@ typedef struct MetalReflexStats {
     double p95_latency_ms;
     double p99_latency_ms;
     double min_latency_ms;
+
+    // --- v0.5 extensions: online camera-gain auto-calibration ---
+    float learned_gain_yaw;      // rad/s per unit input (signed), e.g. -2.4 for inverted X
+    float learned_gain_pitch;    // rad/s per unit input (signed)
+    float camera_gain_confidence; // [0, 1]; 0 until calibrated, scales continuous warps
 } MetalReflexStats;
 
 // v0.3: Inputs for metal_reflex_compute_mfg_residual_warp().
@@ -145,6 +151,89 @@ bool metal_reflex_compute_mfg_residual_warp(
 
 // v0.3: Clear rolling latency percentile samples (keeps adaptive CPU/GPU estimates).
 void metal_reflex_reset_latency_stats(MetalReflexContext *ctx);
+
+// --- v0.5: GPU camera-motion estimator from motion vectors ---
+// The kernel reflex_estimate_camera_mv samples a 32x18 strided grid from mv_tex
+// (RG32Float: xy = previous_uv - current_uv, multiplied by mv_scale_x/y to get UV
+// units) and computes the trimmed mean background screen-space UV shift plus the
+// FOV-exact per-sample rotation, rejecting near-foreground depths when a depth
+// texture is supplied (depth_reversed_z selects reversed-Z decoding).
+//
+// Synchronous helper: encodes the estimator onto mtl_command_buffer, commits it,
+// waits for completion and returns the measured camera rotation. Never use this on
+// a live render thread if a stall is unacceptable; prefer observe_mv_async + poll.
+bool metal_reflex_measure_camera_from_mv(
+    MetalReflexContext *ctx,
+    void *mtl_command_buffer, // fresh id<MTLCommandBuffer>; committed and waited on by this helper
+    void *mv_tex,             // id<MTLTexture> RG32Float (or RG16Float) motion vectors
+    void *optional_depth_tex, // optional id<MTLTexture> R32Float depth (NULL disables depth rejection)
+    uint32_t width, uint32_t height,
+    float mv_scale_x, float mv_scale_y,
+    float fov_y_rad, float aspect,
+    bool depth_reversed_z,
+    float *out_yaw_rad,
+    float *out_pitch_rad
+);
+
+// Non-blocking live path: encodes the estimator into the caller's command buffer
+// (quad-buffered shared readback ring) and returns immediately. The completion
+// handler stores the measured camera pose; poll it with
+// metal_reflex_poll_observed_camera(). Returns false if no ring slot is free or
+// the input is invalid.
+bool metal_reflex_observe_mv_async(
+    MetalReflexContext *ctx,
+    void *mtl_command_buffer,
+    void *mv_tex,
+    void *optional_depth_tex,
+    uint32_t width, uint32_t height,
+    float mv_scale_x, float mv_scale_y,
+    float fov_y_rad, float aspect,
+    bool depth_reversed_z
+);
+
+// Non-blocking poll: returns true and writes the latest completed measured camera
+// rotation if a new observation arrived since the previous poll.
+bool metal_reflex_poll_observed_camera(
+    MetalReflexContext *ctx,
+    float *out_yaw_rad,
+    float *out_pitch_rad
+);
+
+// --- v0.5: online camera-gain calibrator + continuous late-latch warp ---
+// Feed one observed (input, measured camera rotation over frame_dt_s) pair.
+// Learns signed gain_yaw/gain_pitch in rad/s per unit input via robust damped EMA,
+// ignoring deadzone inputs, zero-rotation menus and camera-cut outliers.
+void metal_reflex_feed_camera_observation(
+    MetalReflexContext *ctx,
+    float input_x,
+    float input_y,
+    float measured_yaw_rad,
+    float measured_pitch_rad,
+    double frame_dt_s
+);
+
+// Record timestamped live input (e.g. 250-1000 Hz gamepad/mouse polling) into the
+// context's smooth timestamped input ring for continuous integration.
+void metal_reflex_record_live_input(
+    MetalReflexContext *ctx,
+    float input_x,
+    float input_y,
+    double now_s
+);
+
+// Compute a strictly continuous, monotonic late-latch camera warp for both MFG
+// intermediate frames (t=0.25/0.50/0.75) and real frames (t=1.0). Integrates the
+// learned angular velocity over [frame_render_time_s, present_time_s], scales by
+// camera_gain_confidence and smoothly saturates at +/- 3.5 degrees. Fills
+// out_params for metal_reflex_encode_frame_warp_ex().
+bool metal_reflex_compute_continuous_warp(
+    MetalReflexContext *ctx,
+    double frame_render_time_s,
+    double present_time_s,
+    uint32_t width, uint32_t height,
+    float fov_y_rad, float aspect,
+    MetalReflexWarpParams *out_params
+);
 
 void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out_stats);
 

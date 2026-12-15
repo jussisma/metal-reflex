@@ -708,29 +708,35 @@ int main(void) {
         }
         metal_reflex_destroy(cap_ctx);
 
-        // --- Test 5: Mode selection + OFF vs ON vs ON_PLUS_BOOST latency percentiles ---
+        // --- Test 5: Mode selection + OFF/ON/ON_PLUS_BOOST/ULTRA_LOW_LATENCY percentiles ---
         MetalReflexMode default_mode = metal_reflex_get_mode(ctx);
         metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_ON_PLUS_BOOST);
         MetalReflexMode boost_mode = metal_reflex_get_mode(ctx);
         metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_OFF);
         MetalReflexMode off_mode = metal_reflex_get_mode(ctx);
+        metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_ULTRA_LOW_LATENCY);
+        MetalReflexMode ultra_mode = metal_reflex_get_mode(ctx);
         metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_ON);
         if (default_mode != METAL_REFLEX_MODE_ON ||
             boost_mode != METAL_REFLEX_MODE_ON_PLUS_BOOST ||
             off_mode != METAL_REFLEX_MODE_OFF ||
+            ultra_mode != METAL_REFLEX_MODE_ULTRA_LOW_LATENCY ||
             metal_reflex_get_mode(ctx) != METAL_REFLEX_MODE_ON) {
             fprintf(stderr, "FAIL: mode get/set mismatch\n");
             return 8;
         }
 
-        MetalReflexStats mode_stats[3];
-        const MetalReflexMode modes[3] = {
-            METAL_REFLEX_MODE_OFF, METAL_REFLEX_MODE_ON, METAL_REFLEX_MODE_ON_PLUS_BOOST
+        MetalReflexStats mode_stats[4];
+        const MetalReflexMode modes[4] = {
+            METAL_REFLEX_MODE_OFF, METAL_REFLEX_MODE_ON,
+            METAL_REFLEX_MODE_ON_PLUS_BOOST, METAL_REFLEX_MODE_ULTRA_LOW_LATENCY
         };
-        const char *mode_names[3] = { "OFF", "ON", "ON_PLUS_BOOST" };
+        const char *mode_names[4] = {
+            "OFF", "ON", "ON_PLUS_BOOST", "ULTRA_LOW_LATENCY"
+        };
         const int MODE_FRAMES = 40;
         const int MODE_PASSES = 80;
-        for (int mi = 0; mi < 3; ++mi) {
+        for (int mi = 0; mi < 4; ++mi) {
             if (!run_mode_trial(device, queue, tex_in, tex_out, &wp, modes[mi],
                                 MODE_FRAMES, MODE_PASSES, &mode_stats[mi])) {
                 fprintf(stderr, "FAIL: mode trial failed\n");
@@ -761,11 +767,17 @@ int main(void) {
                     mode_stats[2].p50_latency_ms, mode_stats[1].p50_latency_ms);
             return 8;
         }
-        printf("  [Reflex 1 Mode Summary] OFF->ON saved p50=%.3f ms p95=%.3f ms p99=%.3f ms | ON->BOOST p50 delta=%.3f ms\n",
+        if (!(mode_stats[3].p50_latency_ms <= mode_stats[1].p50_latency_ms + 0.50)) {
+            fprintf(stderr, "FAIL: ULTRA_LOW_LATENCY latency (%.3f ms) not near/below ON (%.3f ms)\n",
+                    mode_stats[3].p50_latency_ms, mode_stats[1].p50_latency_ms);
+            return 8;
+        }
+        printf("  [Reflex 1 Mode Summary] OFF->ON saved p50=%.3f ms p95=%.3f ms p99=%.3f ms | ON->BOOST p50 delta=%.3f ms | ON->ULTRA p50 delta=%.3f ms\n",
                mode_stats[0].p50_latency_ms - mode_stats[1].p50_latency_ms,
                mode_stats[0].p95_latency_ms - mode_stats[1].p95_latency_ms,
                mode_stats[0].p99_latency_ms - mode_stats[1].p99_latency_ms,
-               mode_stats[1].p50_latency_ms - mode_stats[2].p50_latency_ms);
+               mode_stats[1].p50_latency_ms - mode_stats[2].p50_latency_ms,
+               mode_stats[1].p50_latency_ms - mode_stats[3].p50_latency_ms);
 
         // --- Test 6: MFG residual warp helper (unit + GPU warp) ---
         {
@@ -1135,6 +1147,21 @@ int main(void) {
                         (uint64_t)((double)(j + 1) * present_period_ms * 1e6);
                     wait_until_ns(slot_t);
 
+                    // Keep GPU clocks warm before the single timed dispatch: the
+                    // 8.3 ms present slot idle gap otherwise lets headless DVFS
+                    // drift the warp timing well above its true hot-clock cost.
+                    {
+                        id<MTLCommandBuffer> hot_cb = [queue commandBuffer];
+                        for (int w = 0; w < 8; ++w) {
+                            metal_reflex_encode_frame_warp_ex(cad_ctx, (__bridge void *)hot_cb,
+                                (__bridge void *)tex_gen[j], (__bridge void *)tex_gen_depth[j],
+                                (__bridge void *)tex_ui, (__bridge void *)tex_out,
+                                &residual_params[j]);
+                        }
+                        [hot_cb commit];
+                        [hot_cb waitUntilCompleted];
+                    }
+
                     id<MTLCommandBuffer> mcb = [queue commandBuffer];
                     if (!metal_reflex_encode_frame_warp_ex(cad_ctx, (__bridge void *)mcb,
                             (__bridge void *)tex_gen[j], (__bridge void *)tex_gen_depth[j],
@@ -1228,6 +1255,319 @@ int main(void) {
                 free(gen_depth_cpu[j]);
             }
             metal_reflex_destroy(cad_ctx);
+        }
+
+        // --- Test 9: GPU Camera Rotation Estimator from MVs (with foreground occluder) ---
+        {
+            const float mv_yaw = 2.5f * (float)M_PI / 180.0f;
+            const float mv_pitch = -1.5f * (float)M_PI / 180.0f;
+            const float est_fov = 65.0f * (float)M_PI / 180.0f;
+            const float est_aspect = (float)W / (float)H;
+            const float est_near = 0.1f, est_far = 100.0f;
+            const float tan_y = tanf(est_fov * 0.5f);
+            const float tan_x = tan_y * est_aspect;
+            const float cy = cosf(mv_yaw), sy = sinf(mv_yaw);
+            const float cp = cosf(mv_pitch), sp = sinf(mv_pitch);
+
+            float *mv_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+            float *mv_depth_cpu = malloc((size_t)W * H * sizeof(float));
+            if (!mv_cpu || !mv_depth_cpu) {
+                fprintf(stderr, "FAIL: MV estimator allocation\n");
+                return 12;
+            }
+            for (uint32_t y = 0; y < H; ++y) {
+                const float cur_v = ((float)y + 0.5f) / (float)H;
+                const float ndc_y = cur_v * 2.0f - 1.0f;
+                for (uint32_t x = 0; x < W; ++x) {
+                    const float cur_u = ((float)x + 0.5f) / (float)W;
+                    const float ndc_x = cur_u * 2.0f - 1.0f;
+                    float rx = ndc_x * tan_x;
+                    float ry = ndc_y * tan_y;
+                    float rz = 1.0f;
+                    float inv = 1.0f / sqrtf(rx * rx + ry * ry + rz * rz);
+                    rx *= inv; ry *= inv; rz *= inv;
+
+                    // Same camera convention as the warp shader: p_old = R_y(yaw) R_x(pitch) p_new.
+                    const float qy = cp * ry - sp * rz;
+                    const float qz = sp * ry + cp * rz;
+                    const float dx = cy * rx + sy * qz;
+                    const float dy = qy;
+                    const float dz = -sy * rx + cy * qz;
+                    const float old_u = ((dx / dz) / tan_x) * 0.5f + 0.5f;
+                    const float old_v = ((dy / dz) / tan_y) * 0.5f + 0.5f;
+
+                    // Stationary screen-fixed foreground occluder in the centre
+                    // (zero MV, different/near depth) over a rotating background.
+                    const bool fg = (fabsf(ndc_x) <= 0.30f && fabsf(ndc_y) <= 0.30f);
+                    const size_t p = (size_t)y * W + x;
+                    if (fg) {
+                        mv_cpu[p * 2 + 0] = 0.0f;
+                        mv_cpu[p * 2 + 1] = 0.0f;
+                        mv_depth_cpu[p] = ndc_depth_from_z(2.0f, est_near, est_far, true);
+                    } else {
+                        // Store pixel-space motion vectors; mv_scale converts to UV units.
+                        mv_cpu[p * 2 + 0] = (old_u - cur_u) * (float)W;
+                        mv_cpu[p * 2 + 1] = (old_v - cur_v) * (float)H;
+                        mv_depth_cpu[p] = ndc_depth_from_z(10.0f, est_near, est_far, true);
+                    }
+                }
+            }
+
+            MTLTextureDescriptor *mv_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:W height:H mipmapped:NO];
+            mv_desc.usage = MTLTextureUsageShaderRead;
+            mv_desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex_mv = [device newTextureWithDescriptor:mv_desc];
+            id<MTLTexture> tex_mv_depth = [device newTextureWithDescriptor:depth_desc];
+            if (!tex_mv || !tex_mv_depth) {
+                fprintf(stderr, "FAIL: MV estimator texture allocation\n");
+                return 12;
+            }
+            [tex_mv replaceRegion:region mipmapLevel:0 withBytes:mv_cpu bytesPerRow:W * 8];
+            [tex_mv_depth replaceRegion:region mipmapLevel:0
+                               withBytes:mv_depth_cpu bytesPerRow:W * 4];
+
+            const float scale_x = 1.0f / (float)W;
+            const float scale_y = 1.0f / (float)H;
+            float est_yaw = 0.0f, est_pitch = 0.0f;
+            for (int w = 0; w < 3; ++w) {
+                id<MTLCommandBuffer> wcb = [queue commandBuffer];
+                if (!metal_reflex_measure_camera_from_mv(
+                        ctx, (__bridge void *)wcb, (__bridge void *)tex_mv,
+                        (__bridge void *)tex_mv_depth, W, H, scale_x, scale_y,
+                        est_fov, est_aspect, true, &est_yaw, &est_pitch)) {
+                    fprintf(stderr, "FAIL: MV estimator warmup\n");
+                    return 12;
+                }
+            }
+            double mv_samples[11];
+            for (int i = 0; i < 11; ++i) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!metal_reflex_measure_camera_from_mv(
+                        ctx, (__bridge void *)cb, (__bridge void *)tex_mv,
+                        (__bridge void *)tex_mv_depth, W, H, scale_x, scale_y,
+                        est_fov, est_aspect, true, &est_yaw, &est_pitch)) {
+                    fprintf(stderr, "FAIL: MV estimator failed\n");
+                    return 12;
+                }
+                mv_samples[i] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            }
+            double mv_gpu_ms = median_double(mv_samples, 11);
+            double yaw_err = fabs((double)est_yaw - (double)mv_yaw) / fabs((double)mv_yaw);
+            double pitch_err = fabs((double)est_pitch - (double)mv_pitch) / fabs((double)mv_pitch);
+
+            // Non-blocking async observe + poll path.
+            id<MTLCommandBuffer> acb = [queue commandBuffer];
+            if (!metal_reflex_observe_mv_async(
+                    ctx, (__bridge void *)acb, (__bridge void *)tex_mv,
+                    (__bridge void *)tex_mv_depth, W, H, scale_x, scale_y,
+                    est_fov, est_aspect, true)) {
+                fprintf(stderr, "FAIL: observe_mv_async encode failed\n");
+                return 12;
+            }
+            [acb commit];
+            [acb waitUntilCompleted];
+            float async_yaw = 0.0f, async_pitch = 0.0f;
+            bool got_async = false;
+            uint64_t poll_deadline = now_ns() + 200000000ull;
+            while (now_ns() < poll_deadline) {
+                if (metal_reflex_poll_observed_camera(ctx, &async_yaw, &async_pitch)) {
+                    got_async = true;
+                    break;
+                }
+                sched_yield();
+            }
+            double async_yaw_err = got_async
+                ? fabs((double)async_yaw - (double)mv_yaw) / fabs((double)mv_yaw)
+                : 1.0;
+            double async_pitch_err = got_async
+                ? fabs((double)async_pitch - (double)mv_pitch) / fabs((double)mv_pitch)
+                : 1.0;
+
+            printf("  [Reflex 2 MV Camera Estimator @ 1080p] gpu=%.4f ms (med, 32x18 grid) | yaw=%.3f deg (true %.3f, err %.2f%%) pitch=%.3f deg (true %.3f, err %.2f%%) | async poll=%s err yaw %.2f%% pitch %.2f%%\n",
+                   mv_gpu_ms,
+                   est_yaw * 180.0f / (float)M_PI, mv_yaw * 180.0f / (float)M_PI, yaw_err * 100.0,
+                   est_pitch * 180.0f / (float)M_PI, mv_pitch * 180.0f / (float)M_PI, pitch_err * 100.0,
+                   got_async ? "ok" : "timeout",
+                   async_yaw_err * 100.0, async_pitch_err * 100.0);
+
+            if (mv_gpu_ms >= 0.10) {
+                fprintf(stderr, "FAIL: MV estimator GPU time %.4f ms >= 0.10 ms\n", mv_gpu_ms);
+                return 12;
+            }
+            if (yaw_err > 0.03 || pitch_err > 0.03) {
+                fprintf(stderr, "FAIL: MV estimator error > 3%% (yaw %.2f%%, pitch %.2f%%)\n",
+                        yaw_err * 100.0, pitch_err * 100.0);
+                return 12;
+            }
+            if (!got_async || async_yaw_err > 0.03 || async_pitch_err > 0.03) {
+                fprintf(stderr, "FAIL: async MV observation invalid (got=%d yaw_err=%.2f%% pitch_err=%.2f%%)\n",
+                        got_async ? 1 : 0, async_yaw_err * 100.0, async_pitch_err * 100.0);
+                return 12;
+            }
+
+            tex_mv = nil;
+            tex_mv_depth = nil;
+            free(mv_cpu);
+            free(mv_depth_cpu);
+        }
+
+        // --- Test 10: Online Gain Auto-Calibration & Zero-Jitter Continuity ---
+        {
+            MetalReflexConfig cal_cfg = cfg;
+            cal_cfg.enable_frame_warp = true;
+            MetalReflexContext *cal_ctx =
+                metal_reflex_create((__bridge void *)device, &cal_cfg);
+            if (!cal_ctx) {
+                fprintf(stderr, "FAIL: calibration context create\n");
+                return 13;
+            }
+
+            // Uncalibrated context must stay completely still (zero earthquake).
+            MetalReflexConfig still_cfg = cfg;
+            still_cfg.enable_frame_warp = false;
+            MetalReflexContext *still_ctx =
+                metal_reflex_create((__bridge void *)device, &still_cfg);
+            if (!still_ctx) {
+                fprintf(stderr, "FAIL: still context create\n");
+                return 13;
+            }
+            metal_reflex_record_live_input(still_ctx, 0.9f, 0.8f, 0.0);
+            metal_reflex_record_live_input(still_ctx, 0.9f, 0.8f, 0.05);
+            MetalReflexWarpParams still_params;
+            if (!metal_reflex_compute_continuous_warp(
+                    still_ctx, 0.0, 0.0333, W, H, fov_y,
+                    (float)W / (float)H, &still_params) ||
+                still_params.delta_yaw_rad != 0.0f ||
+                still_params.delta_pitch_rad != 0.0f) {
+                fprintf(stderr, "FAIL: uncalibrated continuous warp not zero\n");
+                return 13;
+            }
+            metal_reflex_destroy(still_ctx);
+
+            // Unknown game: arbitrary sensitivity, inverted X (-2.4 rad/s yaw,
+            // +1.6 rad/s pitch) with outlier cut/menu frames in the stream.
+            const float true_gain_yaw = -2.4f;
+            const float true_gain_pitch = 1.6f;
+            const double frame_dt = 1.0 / 30.0;
+            for (int i = 0; i < 20; ++i) {
+                float ix = 0.75f + 0.15f * sinf((float)i * 0.9f);
+                float iy = 0.65f + 0.10f * cosf((float)i * 0.7f);
+                float measured_yaw, measured_pitch;
+                if (i == 10) {
+                    // Camera cut outlier (huge angular velocity, must be rejected).
+                    measured_yaw = 2.0f;
+                    measured_pitch = -1.5f;
+                } else if (i == 15) {
+                    // Menu / ignored input (zero rotation, must be ignored).
+                    measured_yaw = 0.0f;
+                    measured_pitch = 0.0f;
+                } else {
+                    float noise_y = 1.0f + 0.01f * sinf((float)i * 1.7f);
+                    float noise_p = 1.0f + 0.01f * cosf((float)i * 1.3f);
+                    measured_yaw = true_gain_yaw * ix * (float)frame_dt * noise_y;
+                    measured_pitch = true_gain_pitch * iy * (float)frame_dt * noise_p;
+                }
+                metal_reflex_feed_camera_observation(
+                    cal_ctx, ix, iy, measured_yaw, measured_pitch, frame_dt);
+            }
+
+            MetalReflexStats cal_st;
+            metal_reflex_get_stats(cal_ctx, &cal_st);
+            double gain_yaw_err =
+                fabs((double)cal_st.learned_gain_yaw - (double)true_gain_yaw) /
+                fabs((double)true_gain_yaw);
+            double gain_pitch_err =
+                fabs((double)cal_st.learned_gain_pitch - (double)true_gain_pitch) /
+                fabs((double)true_gain_pitch);
+            if (gain_yaw_err > 0.05 || gain_pitch_err > 0.05 ||
+                !(cal_st.learned_gain_yaw < 0.0f) ||
+                !(cal_st.learned_gain_pitch > 0.0f) ||
+                cal_st.camera_gain_confidence < 0.80f) {
+                fprintf(stderr, "FAIL: gain auto-calibration (yaw=%.4f err=%.2f%% pitch=%.4f err=%.2f%% conf=%.3f)\n",
+                        cal_st.learned_gain_yaw, gain_yaw_err * 100.0,
+                        cal_st.learned_gain_pitch, gain_pitch_err * 100.0,
+                        cal_st.camera_gain_confidence);
+                metal_reflex_destroy(cal_ctx);
+                return 13;
+            }
+
+            // High-frequency timestamped input ring (500 Hz) across the frame window.
+            const float live_x = 0.8f;
+            const float live_y = 0.7f;
+            for (int k = 0; k <= 100; ++k) {
+                metal_reflex_record_live_input(cal_ctx, live_x, live_y, (double)k * 0.002);
+            }
+            const double render_t = 0.1;
+            const double present_period = 1.0 / 30.0;
+            const int dir_y = (cal_st.learned_gain_yaw * live_x > 0.0f) ? 1 : -1;
+            const int dir_p = (cal_st.learned_gain_pitch * live_y > 0.0f) ? 1 : -1;
+            double prev_progress_deg = 0.0;
+            float prev_yaw = 0.0f, prev_pitch = 0.0f;
+            int backward_steps = 0;
+            double max_jitter_deg = 0.0;
+            double angles_deg[4] = { 0.0, 0.0, 0.0, 0.0 };
+            for (int j = 0; j < 4; ++j) {
+                const double t_frac = 0.25 * (double)(j + 1);
+                const double present_t = render_t + t_frac * present_period;
+                MetalReflexWarpParams cp;
+                if (!metal_reflex_compute_continuous_warp(
+                        cal_ctx, render_t, present_t, W, H, fov_y,
+                        (float)W / (float)H, &cp) ||
+                    cp.width != W || cp.height != H ||
+                    fabsf(cp.fov_y_rad - fov_y) > 1e-6f) {
+                    fprintf(stderr, "FAIL: continuous warp invalid at t=%.2f\n", t_frac);
+                    metal_reflex_destroy(cal_ctx);
+                    return 13;
+                }
+                const float max_warp_rad = 3.5f * (float)M_PI / 180.0f;
+                if (fabsf(cp.delta_yaw_rad) > max_warp_rad + 1e-5f ||
+                    fabsf(cp.delta_pitch_rad) > max_warp_rad + 1e-5f) {
+                    fprintf(stderr, "FAIL: continuous warp exceeds 3.5 deg clamp\n");
+                    metal_reflex_destroy(cal_ctx);
+                    return 13;
+                }
+                const double progress_deg =
+                    ((double)cp.delta_yaw_rad * (double)dir_y +
+                     (double)cp.delta_pitch_rad * (double)dir_p) * 180.0 / M_PI;
+                angles_deg[j] = progress_deg;
+                if (j > 0) {
+                    const double step_progress = progress_deg - prev_progress_deg;
+                    const double step_yaw =
+                        ((double)cp.delta_yaw_rad - (double)prev_yaw) *
+                        (double)dir_y * 180.0 / M_PI;
+                    const double step_pitch =
+                        ((double)cp.delta_pitch_rad - (double)prev_pitch) *
+                        (double)dir_p * 180.0 / M_PI;
+                    if (!(step_progress > 0.0) || !(step_yaw > 0.0) || !(step_pitch > 0.0)) {
+                        backward_steps++;
+                    }
+                    double jitter = 0.0;
+                    if (step_progress < 0.0) jitter = fmax(jitter, -step_progress);
+                    if (step_yaw < 0.0) jitter = fmax(jitter, -step_yaw);
+                    if (step_pitch < 0.0) jitter = fmax(jitter, -step_pitch);
+                    if (jitter > max_jitter_deg) max_jitter_deg = jitter;
+                }
+                prev_progress_deg = progress_deg;
+                prev_yaw = cp.delta_yaw_rad;
+                prev_pitch = cp.delta_pitch_rad;
+            }
+
+            printf("  [Online Camera Gain Calibration 20 frames] learned_yaw=%.4f (true %.2f, err %.2f%%) learned_pitch=%.4f (true %.2f, err %.2f%%) confidence=%.3f\n",
+                   cal_st.learned_gain_yaw, true_gain_yaw, gain_yaw_err * 100.0,
+                   cal_st.learned_gain_pitch, true_gain_pitch, gain_pitch_err * 100.0,
+                   cal_st.camera_gain_confidence);
+            printf("  [Continuous Late-Latch Warp t=0.25..1.0] total_angle_deg=[%.4f, %.4f, %.4f, %.4f] | backward_steps=%d | max_jitter_deg=%.5f\n",
+                   angles_deg[0], angles_deg[1], angles_deg[2], angles_deg[3],
+                   backward_steps, max_jitter_deg);
+            if (backward_steps != 0 || !(max_jitter_deg < 0.05)) {
+                fprintf(stderr, "FAIL: continuous warp not strictly monotonic (backward=%d max_jitter=%.5f deg)\n",
+                        backward_steps, max_jitter_deg);
+                metal_reflex_destroy(cal_ctx);
+                return 13;
+            }
+            metal_reflex_destroy(cal_ctx);
         }
 
         metal_reflex_destroy(ctx);

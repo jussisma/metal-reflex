@@ -240,14 +240,17 @@ int main(void) {
             }
             metal_reflex_destroy(cctx);
         }
-        printf("metal-reflex v0.4 latency benchmark | GPU: %s | depth+3D warp pass=%.4f ms @ 1080p\n",
+        printf("metal-reflex v0.5 latency benchmark | GPU: %s | depth+3D warp pass=%.4f ms @ 1080p\n",
                device.name.UTF8String, per_pass_ms);
 
-        const char *mode_names[3] = { "OFF(3q)", "ON", "ON_PLUS_BOOST" };
-        const MetalReflexMode modes[3] = {
+        const char *mode_names[4] = {
+            "OFF(3q)", "ON", "ON_PLUS_BOOST", "ULTRA_LOW_LAT"
+        };
+        const MetalReflexMode modes[4] = {
             METAL_REFLEX_MODE_OFF,
             METAL_REFLEX_MODE_ON,
-            METAL_REFLEX_MODE_ON_PLUS_BOOST
+            METAL_REFLEX_MODE_ON_PLUS_BOOST,
+            METAL_REFLEX_MODE_ULTRA_LOW_LATENCY
         };
         const double cpu_sim_ms = 0.5;
 
@@ -259,7 +262,7 @@ int main(void) {
             const int frames = (target_fps == 30) ? 24 : 36;
             printf("\n=== Controlled %d FPS workload (budget %.2f ms, measured %.2f ms GPU/frame, %d warp passes, %d frames, CPU sim %.2f ms, safety_margin %.2f ms) ===\n",
                    target_fps, frame_budget_ms, workload_ms, passes, frames, cpu_sim_ms, 1.5);
-            for (int mi = 0; mi < 3; ++mi) {
+            for (int mi = 0; mi < 4; ++mi) {
                 ModeResult res;
                 memset(&res, 0, sizeof(res));
                 if (!run_mode(device, queue, tex_in, tex_depth, tex_out, &wp, modes[mi],
