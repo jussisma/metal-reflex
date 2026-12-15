@@ -2189,26 +2189,47 @@ int main(void) {
             const uint32_t fgcy0 = H / 2 - 200, fgcy1 = H / 2 + 240;
             size_t fg14_interior_mismatches = 0, fg14_interior_pixels = 0;
             size_t fg14_bg_leaks = 0, fg14_bg_changed = 0;
+            const float inv_z14 = (gwp14.overscan_zoom > 1.0f && gwp14.overscan_zoom <= 1.25f)
+                ? (1.0f / gwp14.overscan_zoom) : 1.0f;
             for (uint32_t y = 48; y < H - 48; ++y) {
                 for (uint32_t x = 48; x < W - 48; ++x) {
                     const size_t i = (size_t)y * W + x;
+                    const float ux = ((float)x + 0.5f) / (float)W;
+                    const float uy = ((float)y + 0.5f) / (float)H;
+                    const float zx = ((ux - 0.5f) * inv_z14 + 0.5f) * (float)W - 0.5f;
+                    const float zy = ((uy - 0.5f) * inv_z14 + 0.5f) * (float)H - 0.5f;
+                    const int zxi = (int)llroundf(zx);
+                    const int zyi = (int)llroundf(zy);
                     const bool in_char =
-                        (x >= fgcx0 && x < fgcx1 && y >= fgcy0 && y < fgcy1);
+                        (zxi >= (int)fgcx0 && zxi < (int)fgcx1 && zyi >= (int)fgcy0 && zyi < (int)fgcy1);
                     if (in_char) {
                         const bool interior =
-                            (x >= fgcx0 + 2 && x + 3 <= fgcx1 &&
-                             y >= fgcy0 + 2 && y + 3 <= fgcy1);
+                            (zxi >= (int)fgcx0 + 3 && zxi + 4 <= (int)fgcx1 &&
+                             zyi >= (int)fgcy0 + 3 && zyi + 4 <= (int)fgcy1);
                         if (!interior) continue;
                         fg14_interior_pixels++;
+                        const int x0 = (int)floorf(zx), y0 = (int)floorf(zy);
+                        const float fx = zx - (float)x0, fy = zy - (float)y0;
+                        const size_t i00 = (size_t)y0 * W + (size_t)x0;
+                        const size_t i10 = i00 + 1, i01 = i00 + W, i11 = i01 + 1;
                         for (int c = 0; c < 3; ++c) {
-                            if (abs((int)out_cpu[i * 4 + c] -
-                                    (int)old_cpu[i * 4 + c]) > 1) {
+                            const float exp_c =
+                                (1.0f - fx) * (1.0f - fy) * (float)old_cpu[i00 * 4 + c] +
+                                fx * (1.0f - fy) * (float)old_cpu[i10 * 4 + c] +
+                                (1.0f - fx) * fy * (float)old_cpu[i01 * 4 + c] +
+                                fx * fy * (float)old_cpu[i11 * 4 + c];
+                            if (fabsf((float)out_cpu[i * 4 + c] - exp_c) > 3.0f) {
                                 fg14_interior_mismatches++;
                                 break;
                             }
                         }
                     } else {
-                        if (out_cpu[i * 4 + 0] > 195 &&
+                        // Exclude 2px feathered silhouette transition ring around zoomed fg
+                        const bool near_char =
+                            (zxi >= (int)fgcx0 - 2 && zxi < (int)fgcx1 + 2 &&
+                             zyi >= (int)fgcy0 - 2 && zyi < (int)fgcy1 + 2);
+                        if (!near_char &&
+                            out_cpu[i * 4 + 0] > 195 &&
                             out_cpu[i * 4 + 1] < 60 &&
                             out_cpu[i * 4 + 2] < 60) {
                             fg14_bg_leaks++;
