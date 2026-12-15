@@ -1,6 +1,6 @@
 # Integration Guide — `libmetal_reflex.dylib`
 
-This guide shows copy-pasteable integration for native Metal renderers and Wine/Metal bridges. The library exposes a pure C ABI in [`include/metal_reflex.h`](../include/metal_reflex.h), ships as a universal binary (`x86_64` + `arm64`), and embeds the MSL 3.2 warp shader so no external `.metal` file is needed at runtime.
+This guide shows copy-pasteable integration for native Metal renderers and Wine/Metal bridges. The library exposes a pure C ABI in [`include/metal_reflex.h`](../include/metal_reflex.h), ships as a universal binary (`x86_64` + `arm64`), and embeds the MSL 3.2 warp shader (frame warp + v0.5 MV camera estimator) so no external `.metal` file is needed at runtime.
 
 ## 1. Build artifact
 
@@ -27,6 +27,8 @@ Real frame:
 ```
 
 Late-latch note: for the tightest result, sample input/late camera pose as late as possible, encode the scene, then encode the warp (`metal_reflex_encode_frame_warp_ex`) into the same command buffer after the scene render and before `present`. The warp pass reads `color_in`, optional `depth_in` (`R32Float` NDC depth), optional `ui_tex` (HUD), and writes `color_out`. Use distinct source/destination textures (ping-pong or drawable texture) to avoid read/write hazards.
+
+v0.5 note: for calibrated automatic warping, feed observed camera rotation with `metal_reflex_feed_camera_observation()`, record timestamped live input with `metal_reflex_record_live_input()`, and replace manual `delta_yaw_rad`/`delta_pitch_rad` with `metal_reflex_compute_continuous_warp()` for **both** intermediate (`t = 0.25/0.50/0.75`) and real (`t = 1.0`) frames. See section 7.
 
 ### Textures and parameters
 
@@ -319,6 +321,7 @@ pub type MetalReflexMode = i32;
 pub const MODE_OFF: MetalReflexMode = 0;
 pub const MODE_ON: MetalReflexMode = 1;
 pub const MODE_ON_PLUS_BOOST: MetalReflexMode = 2;
+pub const MODE_ULTRA_LOW_LATENCY: MetalReflexMode = 3;
 
 #[repr(C)]
 pub struct MetalReflexContext {
@@ -383,6 +386,9 @@ pub struct MetalReflexStats {
     pub p95_latency_ms: f64,
     pub p99_latency_ms: f64,
     pub min_latency_ms: f64,
+    pub learned_gain_yaw: f32,
+    pub learned_gain_pitch: f32,
+    pub camera_gain_confidence: f32,
 }
 
 type CreateFn = unsafe extern "C" fn(*mut c_void, *const MetalReflexConfig) -> *mut MetalReflexContext;
@@ -629,3 +635,127 @@ bool warp_mfg_frame(MetalReflexContext *ctx,
 - **Encoding order:** ensure `libmetal_mfg` has produced/encoded the generated colour/depth before the warp in the same command buffer (or an earlier committed buffer with a wait/synchronization). The warp is a single compute dispatch appended before present.
 - **Pacing:** keep Reflex 1's `metal_reflex_sleep` + `attach_command_buffer` on the real frame schedule (e.g. `target_fps = 30.0` for a 30 → 120 x4 cadence). Intermediate present slots are driven by the MFG/present cadence; call `metal_reflex_compute_mfg_residual_warp` + `_ex` at each slot. If you also want the 1-in-flight event cap on intermediate command buffers, attach them too, but budget for the 120 Hz present interval.
 - **Validation:** the v0.4 GPU test verifies exactly this x4 cadence on Apple M4 Max: real frames paced at ~33.71 ms, all three intermediate `t` values, HUD `0 mismatches`, per-warp GPU median 0.134–0.189 ms (<0.25 ms), PSNR 54.9–55.5 dB. See `docs/CHRONICLE.md`.
+
+---
+
+## 7. v0.5 — Live Auto-Calibration, GPU MV Estimation & Continuous Warp
+
+v0.5 resolves the v0.4 field finding that a hardcoded angular gain + intermediate-only warping causes camera jitter. The complete live loop is:
+
+```text
+Input polling thread / high-frequency callback (250-1000 Hz):
+  metal_reflex_record_live_input(ctx, input_x, input_y, now_s);
+
+Render thread (real frame):
+  1. metal_reflex_sleep(ctx)                  // mode ULTRA_LOW_LATENCY forces 1-in-flight, 0.35 ms margin
+  2. metal_reflex_mark_sim_start(ctx)
+  3. sample input, render scene -> color_in, depth_in, mv_tex, hud_tex
+  4. encode async MV estimate into the SAME command buffer (non-blocking):
+       metal_reflex_observe_mv_async(ctx, cb, mv_tex, depth_in, W, H,
+                                     1.0f / W, 1.0f / H,
+                                     fov_y_rad, aspect, depth_reversed_z);
+  5. compute continuous late-latch warp for this real frame (t = 1.0):
+       metal_reflex_compute_continuous_warp(ctx, frame_render_time_s,
+                                            present_time_s, W, H,
+                                            fov_y_rad, aspect, &wp);
+       metal_reflex_encode_frame_warp_ex(ctx, cb, color_in, depth_in,
+                                         hud_tex, color_out, &wp);
+  6. metal_reflex_mark_sim_end(ctx)
+  7. metal_reflex_attach_command_buffer(ctx, cb)
+  8. commit + present
+
+Next frame / after GPU completion:
+  float obs_yaw, obs_pitch;
+  if (metal_reflex_poll_observed_camera(ctx, &obs_yaw, &obs_pitch)) {
+      metal_reflex_feed_camera_observation(ctx, latest_input_x, latest_input_y,
+                                           obs_yaw, obs_pitch, frame_dt_s);
+  }
+
+Each intermediate MFG frame at t = 0.25 / 0.50 / 0.75:
+  metal_reflex_compute_continuous_warp(ctx, frame_render_time_s,
+                                       present_time_s, W, H,
+                                       fov_y_rad, aspect, &wp);
+  metal_reflex_encode_frame_warp_ex(ctx, mfg_cb, mfg_color, mfg_depth,
+                                    hud_tex, present_color, &wp);
+  commit + present
+```
+
+### 7.1 Motion-vector texture contract
+
+`mv_tex` is an `RG32Float` (or `RG16Float`) texture the engine writes while rendering the frame:
+
+- `mv_tex.xy = previous_uv - current_uv` in the engine's units.
+- `mv_scale_x`, `mv_scale_y` convert that raw value to normalized UV shift. For pixel-space motion vectors, pass `1.0f / width`, `1.0f / height`. To flip a forward-vector (`current - previous`) convention, pass negative scales (`-1.0f / width`, `-1.0f / height`).
+- Optional `optional_depth_tex`: `R32Float` NDC depth of the current frame; set `depth_reversed_z` to match the renderer. `NULL` disables near-foreground rejection and relies on trimmed-mean outlier rejection alone.
+- The kernel samples a fixed 32 × 18 background grid and returns the trimmed mean UV shift plus FOV-exact per-sample rotation, recovering yaw/pitch at 2.5° / -1.5° with 0.00 % error and ~0.018–0.033 ms median GPU at 1080p on M4 Max (0.0325 ms in the final capture).
+
+Prefer the **non-blocking** path on a live render thread:
+
+```c
+// Encode into the frame command buffer before commit (never stalls the CPU):
+bool ok = metal_reflex_observe_mv_async(
+    ctx, command_buf, mv_tex, optional_depth_tex,
+    width, height,
+    mv_scale_x, mv_scale_y,
+    fov_y_rad, aspect, depth_reversed_z);
+
+// Later, non-blocking poll (returns true only when a new result is ready):
+float measured_yaw = 0.0f, measured_pitch = 0.0f;
+if (metal_reflex_poll_observed_camera(ctx, &measured_yaw, &measured_pitch)) {
+    metal_reflex_feed_camera_observation(
+        ctx, last_input_x, last_input_y,
+        measured_yaw, measured_pitch, frame_dt_s);
+}
+```
+
+For offline tests or renderers that can tolerate a sync point, use the synchronous helper instead:
+
+```c
+id<MTLCommandBuffer> cb = [queue commandBuffer]; // fresh, committed & waited by helper
+float yaw = 0.0f, pitch = 0.0f;
+if (!metal_reflex_measure_camera_from_mv(
+        ctx, (__bridge void *)cb, (__bridge void *)mv_tex,
+        (__bridge void *)depth_tex, width, height,
+        1.0f / (float)width, 1.0f / (float)height,
+        fov_y_rad, aspect, true, &yaw, &pitch)) {
+    // fall back to engine camera delta or skip calibration this frame
+}
+```
+
+### 7.2 Online calibration & continuous warp rules
+
+- **Feed observations only when input is active and camera rotation is coherent.** `metal_reflex_feed_camera_observation()` internally ignores `|input| <= 0.08`, zero-rotation menus (`< 0.05 rad/s`), camera-cut spikes (`> 20 rad/s`), and innovation outliers (`> max(0.6 * |learned_gain|, 0.75 rad/s)`). Signs are learned automatically: inverted X produces negative `learned_gain_yaw` (e.g. `-2.40 rad/s` per unit input).
+- **`camera_gain_confidence` gates warping.** It starts at 0 and rises by `0.15 * (1 - conf)` per coherent frame; until calibrated, `metal_reflex_compute_continuous_warp()` returns exactly zero rotation (no earthquake). Confidence is exposed in `MetalReflexStats` together with `learned_gain_yaw` and `learned_gain_pitch`.
+- **Record live input at 250–1000 Hz** with `metal_reflex_record_live_input(ctx, ix, iy, now_s)` using a monotonic clock (e.g. `CACurrentMediaTime()`). Timestamps must be non-decreasing; the 512-entry ring drops oldest samples when full.
+- **Use the same continuous warp call for every present slot.** `metal_reflex_compute_continuous_warp()` integrates learned angular velocity over `[frame_render_time_s, present_time_s]` and applies smooth `tanh` saturation at `±3.5 degrees`, scaled by confidence. For MFG intermediate frames pass their own later `present_time_s` (`frame_render_time_s + t * frame_period`); for the real frame pass its present time (`t = 1.0`). The angle is strictly monotonic in present time with zero backward steps, eliminating intermediate/real-frame step discontinuities.
+- **`ULTRA_LOW_LATENCY` mode:** `metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_ULTRA_LOW_LATENCY)` forces `max_frames_in_flight = 1`, sets a 0.35 ms safety margin (tightening toward 0.18 ms during bursts), and uses `max(EMA, p90)` pacing for the lowest possible input-to-photon latency.
+
+### 7.3 Rust FFI additions (v0.5)
+
+```rust
+type MeasureMvFn = unsafe extern "C" fn(
+    *mut MetalReflexContext, *mut c_void, *mut c_void, *mut c_void,
+    u32, u32, f32, f32, f32, f32, u8, *mut f32, *mut f32,
+) -> bool;
+type ObserveMvAsyncFn = unsafe extern "C" fn(
+    *mut MetalReflexContext, *mut c_void, *mut c_void, *mut c_void,
+    u32, u32, f32, f32, f32, f32, u8,
+) -> bool;
+type PollObservedCameraFn =
+    unsafe extern "C" fn(*mut MetalReflexContext, *mut f32, *mut f32) -> bool;
+type FeedObservationFn = unsafe extern "C" fn(
+    *mut MetalReflexContext, f32, f32, f32, f32, f64,
+);
+type RecordLiveInputFn =
+    unsafe extern "C" fn(*mut MetalReflexContext, f32, f32, f64);
+type ComputeContinuousWarpFn = unsafe extern "C" fn(
+    *mut MetalReflexContext, f64, f64, u32, u32, f32, f32,
+    *mut MetalReflexWarpParams,
+) -> bool;
+```
+
+Symbols: `metal_reflex_measure_camera_from_mv`, `metal_reflex_observe_mv_async`, `metal_reflex_poll_observed_camera`, `metal_reflex_feed_camera_observation`, `metal_reflex_record_live_input`, `metal_reflex_compute_continuous_warp`.
+
+### 7.4 v0.5 validation (Apple M4 Max)
+
+`make test` Test 9 verifies the GPU MV estimator at 1080p with a stationary central foreground occluder: median **0.0325 ms** (0.018–0.033 ms across runs), yaw **2.500°** / pitch **-1.500°** with **0.00 % error**, and async observe+poll error **0.00 %**. Test 10 verifies 20-frame online calibration from inverted-X sensitivity (`-2.4 rad/s` yaw, `+1.6 rad/s` pitch) with camera-cut and menu outlier frames: learned **-2.4010 / +1.6002** (0.04 % / 0.01 % error, confidence **0.946**), and continuous warp at `t = 0.25/0.50/0.75/1.0` produces **0 backward steps** and **max jitter 0.00000°**. `ULTRA_LOW_LATENCY` p50 is **2.224 ms** vs `ON` **3.439 ms** in the mode trial. Exact captured outputs are in [`docs/CHRONICLE.md`](CHRONICLE.md).

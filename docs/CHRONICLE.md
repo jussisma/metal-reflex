@@ -1,4 +1,4 @@
-# Engineering Chronicle — `metal-reflex` v0.1 → v0.4
+# Engineering Chronicle — `metal-reflex` v0.1 → v0.5
 
 All measurements below are real runs on **Apple M4 Max**, macOS, headless (`make test` / `make bench`; no GUI windows). GPU timings are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians unless noted. Benchmarks and latency traces vary slightly with GPU clock state and OS scheduling; representative captured outputs are recorded verbatim. The test executable itself completes in ~1.4 s (headless, brief GPU work).
 
@@ -189,3 +189,80 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
    - **Continuous late-latch warp across both intermediate AND real frames** so the camera angle advances monotonically with zero step discontinuities, plus
    - **Tighter Reflex 1 queue elimination** (true 1-slot presentation pipeline, sleeping right before input sampling).
    These form the specification for **v0.5**.
+
+---
+
+## v0.5 — Online Camera-Gain Auto-Calibrator, Continuous Zero-Jitter Warp, Ultra-Low-Latency Mode (2026-12-15)
+
+**Scope**
+
+- **GPU camera-motion estimator (`reflex_estimate_camera_mv`)** in `shaders/reflex_warp.metal`:
+  - Lightweight MSL 3.2 compute kernel dispatched as one 576-thread threadgroup over a fixed **32 × 18** strided grid (`<0.05 ms` target at 1080p).
+  - Samples engine motion vectors (`RG32Float`/`RG16Float`, `xy = previous_uv - current_uv`, converted to UV via `mv_scale_x/y`); optional `R32Float` depth rejects near foreground samples via a 256-bin threadgroup histogram median (`reversed-Z` and `forward-Z` supported).
+  - Computes trimmed mean screen-space UV shift `(mean_du, mean_dv)` (parallel tree reductions + `2.5σ` clipping) **and** exact per-sample `(yaw, pitch)` rotation from each pixel's screen ray to its old ray, avoiding wide-FOV averaging bias.
+  - CPU conversion fallback `atan(2 * du * tan_half_fov_x)` / `atan(-2 * dv * tan_half_fov_y)`; prefers FOV-exact per-sample rotation mean when valid.
+- **Readback paths:**
+  - Synchronous `metal_reflex_measure_camera_from_mv()` (encodes, commits, waits on caller's command buffer) for tests/offline.
+  - Non-blocking `metal_reflex_observe_mv_async()` + `metal_reflex_poll_observed_camera()` using an 8-slot shared-memory readback ring and completion-handler generation counter so live renderers never stall on CPU readback.
+- **Online camera-gain auto-calibrator** inside `MetalReflexContext`:
+  - `metal_reflex_feed_camera_observation()` learns signed `learned_gain_yaw` / `learned_gain_pitch` (rad/s per unit input) via damped EMA (`alpha = 0.25`) with `0.08` deadzone, `[0.05, 20] rad/s` coherence bounds (ignores menus/camera cuts), and innovation gate `max(0.6 * |gain|, 0.75 rad/s)`.
+  - `camera_gain_confidence` in `[0,1]` starts at 0 and rises `conf += 0.15 * (1 - conf)` per coherent frame; exposed with learned gains in `MetalReflexStats`. Warps remain exactly zero until calibrated.
+- **Live input ring + continuous late-latch warp:**
+  - `metal_reflex_record_live_input()` records 250–1000 Hz timestamped samples in a 512-entry ring.
+  - `metal_reflex_compute_continuous_warp(ctx, frame_render_time_s, present_time_s, ...)` integrates learned angular velocity over `[render, present]` per axis, scales by confidence, and applies smooth monotonic saturation `conf * 3.5° * tanh(raw / 3.5°)`.
+  - Works for **both** MFG intermediate frames (`t = 0.25/0.50/0.75`) and real frames (`t = 1.0`), eliminating cadence boundary steps.
+- **Ultra-low-latency mode:** `METAL_REFLEX_MODE_ULTRA_LOW_LATENCY = 3`, forcing `max_frames_in_flight = 1`, `0.35 ms` safety margin (shrinking toward `0.18 ms` during rapid bursts), and aggressive `max(EMA, p90)` pacing.
+- **Verification:** Tests 9 (GPU MV estimator + async path) and 10 (20-frame calibration + zero-jitter continuity) added to `tests/test_reflex_gpu.m`; Test 5 and `tools/reflex_bench.m` extended with `ULTRA_LOW_LATENCY`. Test 8 now runs a short hot-clock warmup before each timed cadence warp because headless DVFS idle gaps could otherwise double single-dispatch GPU timings above the 0.25 ms test bound.
+- **Docs:** `docs/ADR/ADR-003-online-camera-gain-and-continuous-warp.md`, updated `docs/ARCHITECTURE.md`, `docs/INTEGRATION.md`, `README.md`.
+
+**`make clean && make test && make bench && lipo -info` — Apple M4 Max (real final-run capture)**
+
+| Check | Real result |
+|---|---|
+| Build | `-Wall -Wextra -Werror`, **0 warnings / 0 errors** |
+| Universal dylib | `lipo -info build/libmetal_reflex.dylib` → **x86_64 arm64** |
+| Test executable runtime | ~**1.15 s** headless wall clock, brief GPU work |
+| Rotational warp @ 1080p | GPU median **0.044 ms** (max 0.045 ms); **22.97 → 57.21 dB** (+34.24 dB) |
+| Depth+UI 3D warp @ 1080p | GPU median **0.174 ms**; world **56.72 dB** (unwarped 11.44 dB, +45.28 dB); UI opaque **110,304**, mismatches **0**; world pixels changed **1,963,279** |
+| Reflex 1 pacing | naive_3q **2.67 ms** → reflex_1q **0.76 ms**; saved **1.92 ms** (**71.7 %**) |
+| Reflex 1 stats | `ema_cpu=0.023`, `p90_cpu=0.035`; `ema_gpu=0.557`, `p90_gpu=0.564`; `in→submit=0.010`, `submit→gpu_done=0.737`, `in→gpu_done=0.747 ms`; `paced=12`, `warped=602` |
+| `target_fps=120` cap sanity | avg **11.144 ms** (target 8.333 ms; min 10.442, max 11.222; span 122.58 ms); `p90_cpu=0.200 ms` |
+| Mode OFF | p50 **5.467 ms**, p95 **5.530 ms**, p99 **5.605 ms**, min **2.369 ms** (`ema_gpu=1.850`, `p90_gpu=1.846`, `ema_cpu=0.414`) |
+| Mode ON | p50 **3.439 ms**, p95 **3.572 ms**, p99 **3.585 ms**, min **2.334 ms** (`ema_gpu=1.800`, `p90_gpu=1.793`, `ema_cpu=0.375`) |
+| Mode ON_PLUS_BOOST | p50 **2.272 ms**, p95 **2.387 ms**, p99 **2.433 ms**, min **2.203 ms** (`ema_gpu=1.795`, `p90_gpu=1.781`, `ema_cpu=0.380`) |
+| Mode ULTRA_LOW_LATENCY | p50 **2.224 ms**, p95 **2.241 ms**, p99 **2.434 ms**, min **2.199 ms** (`ema_gpu=1.749`, `p90_gpu=1.701`, `ema_cpu=0.376`) |
+| Mode summary | OFF→ON saved p50 **2.027 ms**, p95 **1.958 ms**, p99 **2.020 ms**; ON→BOOST p50 delta **1.168 ms**; ON→ULTRA p50 delta **1.215 ms** |
+| MFG residual warp @ t=0.50 | unwarped **23.32 dB** → warped **56.47 dB** (+33.15 dB) |
+| Foreground-protected warp @ 1080p | GPU median **0.165 ms**; background **1,899,322**, colour leaks **27**; foreground interior PSNR **99.00 dB** (full 24.40 dB); disoccluded samples **58,878**, silhouette PSNR **33.42 dB** |
+| MFG + Reflex 2 x4 cadence (30 → 120 FPS) | real-frame interval avg **34.05 ms** (target 33.33; min 33.34, max 34.91) over 7 paced frames; 21 intermediate warps; UI opaque **110,304**, mismatches **0**; median GPU/warp **t=0.25: 0.107 ms**, **t=0.50: 0.119 ms**, **t=0.75: 0.107 ms** (max 0.178 ms); PSNR **t=0.25: 55.48 dB**, **t=0.50: 54.93 dB**, **t=0.75: 55.40 dB** |
+| **Test 9 — GPU MV camera estimator @ 1080p** | 32×18 grid, central stationary foreground occluder (different depth) over rotating background; GPU median **0.0325 ms** (`<0.05 ms` target, `<0.10 ms` test limit); recovered yaw **2.500°** (true 2.500°, err **0.00 %**), pitch **-1.500°** (true -1.500°, err **0.00 %**); async observe+poll `ok`, err yaw **0.00 %**, pitch **0.00 %** |
+| **Test 10 — Online gain auto-calibration (20 frames)** | unknown game with inverted X: learned yaw **-2.4010** (true **-2.40**, err **0.04 %**), learned pitch **1.6002** (true **1.60**, err **0.01 %**), confidence **0.946**; camera-cut and menu outlier frames rejected |
+| **Test 10 — Continuous warp continuity** | uncalibrated warp exactly zero; total camera angle `t=0.25→1.0` = **[1.3508, 2.5745, 3.5938, 4.3923]°**; **0 backward steps**, **max_jitter_deg = 0.00000°** (`<0.05°`) |
+
+**`make bench` v0.5 (real captured run)** — `depth+3D warp pass = 0.0806 ms @ 1080p`
+
+**Controlled 30 FPS workload** (budget 33.33 ms; measured 33.25 ms GPU/frame; 406 warp passes; 24 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 99.420 | 100.194 | 100.280 | 34.214 | 33.13 | 32.980 | 0.613 |
+| ON | 34.687 | 34.954 | 34.964 | 33.795 | 40.53 | 33.444 | 0.616 |
+| ON_PLUS_BOOST | 34.225 | 34.937 | 34.973 | 34.079 | 40.71 | 33.439 | 0.615 |
+| ULTRA_LOW_LAT | 34.449 | 34.948 | 35.023 | 33.348 | 40.79 | 33.206 | 0.614 |
+
+**Controlled 60 FPS workload** (budget 16.67 ms; measured 16.67 ms GPU/frame; 202 warp passes; 36 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 49.754 | 49.918 | 49.932 | 17.408 | 16.61 | 16.600 | 0.559 |
+| ON | 17.442 | 18.123 | 18.821 | 17.063 | 20.60 | 16.647 | 0.578 |
+| ON_PLUS_BOOST | 17.520 | 18.060 | 18.072 | 16.860 | 21.65 | 16.155 | 0.571 |
+| ULTRA_LOW_LAT | 17.836 | 18.168 | 18.174 | 16.837 | 21.62 | 16.652 | 0.630 |
+
+**Observations**
+
+- The v0.4 field failure (hardcoded gain + intermediate-only warp → camera earthquake) is addressed end-to-end: gain and sign are learned online from GPU motion vectors (with non-blocking shared-buffer readback), confidence gates warping to exact zero before calibration, and a single timestamped continuous integral drives both intermediate and real frames with zero backward steps.
+- The MV estimator measured **0.0325 ms** median at 1080p in the final capture (as low as **0.0184 ms** in a hotter-clock run), well below the 0.05 ms design target. The initial serial single-thread implementation was ~0.41 ms; moving depth median to a threadgroup histogram and trimmed means to parallel tree reductions cut it by >12×.
+- Test 10 converged within **0.04 % / 0.01 %** of the true -2.4 / +1.6 rad/s gains in 20 frames even with injected camera-cut and menu frames, and produced **0 backward steps / 0.00000° jitter** across `t = 0.25 → 0.50 → 0.75 → 1.0`.
+- `ULTRA_LOW_LATENCY` forced 1-frame queue depth and 0.35 ms margin yielded the lowest test-mode p50 (**2.224 ms** vs **3.439 ms** ON). At the saturated-GPU bench cadences all capped modes sit near one frame period (30 FPS ~34.2–34.7 ms, 60 FPS ~17.4–17.8 ms) and sub-millisecond differences are within run-to-run noise; OFF remains ~3 frame periods behind at 30 FPS and ~3 at 60 FPS.
+- Headless GPU DVFS causes wide variance on isolated sub-0.1 ms dispatches (0.10–0.28 ms measured for the same depth+UI warp across runs); Test 8's hot-clock warmup before each timed cadence warp stabilizes it around **0.11 ms** per warp in the final capture. Rotation PSNR (57.21 dB), depth+UI world PSNR (56.72 dB), HUD bit-exactness (0 mismatches), and foreground leak count (27) remain unchanged from v0.3/v0.4.
