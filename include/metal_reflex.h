@@ -49,6 +49,12 @@ typedef struct MetalReflexWarpParams {
     float overscan_zoom;     // >= 1.0 zooms ray frustum inward so rotated UVs stay in [0,1]; <= 1.0 = off
     bool auto_overscan;      // true => compute exact minimum zoom covering all 4 corners
     float max_overscan_zoom; // Optional cap for auto_overscan (<= 1.0 => default 1.08f)
+
+    // --- v0.7 extensions (zero-initialise for legacy behaviour) ---
+    // Depth cutoff in view-space meters (requires depth_in != NULL): pixels with
+    // view_z <= foreground_lock_depth_m (e.g. a 3rd-person avatar or 1st-person
+    // viewmodel) remain 100% screen-anchored while the background warps cleanly.
+    float foreground_lock_depth_m;
 } MetalReflexWarpParams;
 
 typedef struct MetalReflexStats {

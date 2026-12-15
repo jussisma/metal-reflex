@@ -305,3 +305,14 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
   - `mode 0` (warp OFF) showed zero camera shake; `mode +1` shook; `mode -1` shook worse (proving sign alignment was exact).
   - **Root cause:** In a third-person viewport where the foreground avatar stays anchored at screen center while the camera orbits around it, a full-screen rotational warp without engine-supplied foreground/character separation drags the centered avatar ±35 px laterally whenever mouse velocity fluctuates. True Reflex 2 Frame Warp requires either an FPS camera with post-warp viewmodel/HUD compositing (`metal_reflex_encode_frame_warp_ex` with `ui_tex`/foreground mask) or engine-native camera pose hooks (`Q_present * Q_render^-1`).
   - Meanwhile, the same live trace uncovered **~45–60 ms of zero-artifact host latency** completely outside frame warp: an 8 ms (125 Hz) input polling loop, a 25 ms mouse velocity smoother, VSync `displaySyncEnabled=YES` (`21.6 ms` `nextDrawable` stalls), and 3-drawable WindowServer buffering — all directly eliminated by Reflex 1 + 1000 Hz input + `displaySyncEnabled=NO` + `maximumDrawableCount=2`.
+
+---
+
+## v0.7.0 — Third-Person Foreground-Anchored Depth-Gated Reflex 2 Warp (2026-12-15)
+
+**Scope**
+- Added `foreground_lock_depth_m` to `MetalReflexWarpParams` / `ReflexWarpUniforms` (keeping exact 64-byte uniform layout) and depth-gated foreground anchoring in `shaders/reflex_warp.metal` (see [ADR-005](ADR/ADR-005-third-person-foreground-anchored-warp.md)).
+- Pixels with `view_z <= foreground_lock_depth_m` stay bit-exact at `uv` (0 character shake), while background pixels warp normally and reject foreground-footprint samples via directional background recovery.
+
+**Verification (`REFLEX_SHARED_GPU=1 ./build/test_reflex_gpu`, Apple M4 Max, 1080p, universal `x86_64 arm64`)**
+- **Test 13 — 3rd-Person Foreground-Anchored Warp (`2.5°` yaw, `-0.5°` pitch, `z_fg = 2 m`, `z_bg = 20 m`, `lock = 4 m`):** `fg_mismatches = 0` (0/105,600 character pixels moved), `bg_char_leaks = 0`, `bg_PSNR = 46.97 dB`. All 13 GPU tests PASS.

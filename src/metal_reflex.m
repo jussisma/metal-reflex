@@ -33,7 +33,7 @@ typedef struct ReflexWarpUniforms {
     uint32_t has_depth;
     uint32_t has_ui;
     float inv_zoom;
-    uint32_t pad1;
+    float fg_lock_depth_m;
 } ReflexWarpUniforms;
 
 _Static_assert(sizeof(ReflexWarpUniforms) == 64, "shader uniform layout must stay 64 bytes");
@@ -670,6 +670,9 @@ bool metal_reflex_encode_frame_warp_ex(
         }
         if (eff_zoom > 1.25f) eff_zoom = 1.25f;
         u.inv_zoom = 1.0f / eff_zoom;
+        u.fg_lock_depth_m = (use_depth && isfinite(params->foreground_lock_depth_m) && params->foreground_lock_depth_m > 0.0f)
+            ? params->foreground_lock_depth_m
+            : 0.0f;
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx->pso_warp];

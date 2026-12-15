@@ -17,7 +17,7 @@ struct ReflexWarpUniforms {
     uint has_depth;
     uint has_ui;
     float inv_zoom;
-    uint pad1;
+    float fg_lock_depth_m;
 };
 
 // Convert NDC depth in [0,1] to positive view-space Z distance.
@@ -89,6 +89,30 @@ kernel void reflex_frame_warp(
 
     const float2 inv_size = 1.0f / float2((float)u.width, (float)u.height);
     float2 uv = (float2(gid) + 0.5f) * inv_size;
+
+    // v0.7 foreground-anchored lock (3rd-person avatar / 1st-person viewmodel):
+    // pixels closer than fg_lock_depth_m remain 100% locked to their screen anchor
+    // so camera reprojection never drags or shakes a centered foreground character.
+    const bool fg_lock_on = (u.has_depth != 0u && u.fg_lock_depth_m > 0.0f);
+    if (fg_lock_on) {
+        const float z_here = reflex_decode_depth(reflex_read_depth(depth_in, uv), u);
+        if (z_here <= u.fg_lock_depth_m) {
+            float3 fg_rgb = color_in.sample(lin, uv).rgb;
+            if (u.has_ui != 0u && gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
+                const float4 ui = ui_tex.read(gid);
+                if (ui.a >= 0.999999f) {
+                    color_out.write(float4(ui.rgb, 1.0f), gid);
+                    return;
+                }
+                if (ui.a > 0.0f) {
+                    fg_rgb = ui.rgb * ui.a + fg_rgb * (1.0f - ui.a);
+                }
+            }
+            color_out.write(float4(fg_rgb, 1.0f), gid);
+            return;
+        }
+    }
+
     float2 ndc = uv * 2.0f - 1.0f; // [-1, 1], +x right, +y down
 
     // v0.6 dynamic overscan zoom: scale NDC rays slightly inward around optical
@@ -183,7 +207,30 @@ kernel void reflex_frame_warp(
             }
         }
 
-        if (edge_discontinuity) {
+        if (fg_lock_on && !oob && z_ref <= u.fg_lock_depth_m) {
+            // Background pixel warped into the locked foreground character's footprint:
+            // never copy character pixels into the background; step outward along the
+            // warp displacement to recover the adjacent unoccluded background surface.
+            float2 dir = old_uv - uv;
+            float dlen = length(dir);
+            float2 step_uv = (dlen > 1e-5f) ? (dir / dlen) * inv_size * 4.0f : float2(inv_size.x * 4.0f, 0.0f);
+            bool recovered = false;
+            for (int step_i = 1; step_i <= 12; ++step_i) {
+                float2 cand1 = clamp(old_uv + step_uv * float(step_i), float2(0.0f), float2(1.0f));
+                if (reflex_decode_depth(reflex_read_depth(depth_in, cand1), u) > u.fg_lock_depth_m) {
+                    c = color_in.sample(lin, cand1);
+                    recovered = true;
+                    break;
+                }
+                float2 cand2 = clamp(uv - step_uv * float(step_i), float2(0.0f), float2(1.0f));
+                if (reflex_decode_depth(reflex_read_depth(depth_in, cand2), u) > u.fg_lock_depth_m) {
+                    c = color_in.sample(lin, cand2);
+                    recovered = true;
+                    break;
+                }
+            }
+            if (!recovered) c = color_in.sample(lin, uv);
+        } else if (edge_discontinuity) {
             // Foreground protection on silhouettes: test each 3x3 depth
             // hypothesis against the old depth buffer and pick the nearest
             // consistent surface along the new view ray. This keeps foreground
