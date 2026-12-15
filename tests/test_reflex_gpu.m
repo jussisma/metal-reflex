@@ -273,6 +273,46 @@ static void draw_ui(uint8_t *ui, uint32_t w, uint32_t h) {
     }
 }
 
+// Build a synthetic rotating-camera MV + reversed-Z depth pair for the MV
+// estimator / auto foreground-lock detection tests.
+static void render_mv_scene(
+    float *mv, float *depth, uint32_t w, uint32_t h,
+    float yaw, float pitch, float fov_y, float aspect,
+    bool has_char, float fg_z, float bg_z,
+    float near_p, float far_p
+) {
+    const float tan_y = tanf(fov_y * 0.5f);
+    const float tan_x = tan_y * aspect;
+    const float cy = cosf(yaw), sy = sinf(yaw);
+    const float cp = cosf(pitch), sp = sinf(pitch);
+    for (uint32_t y = 0; y < h; ++y) {
+        const float cur_v = ((float)y + 0.5f) / (float)h;
+        const float ndc_y = cur_v * 2.0f - 1.0f;
+        for (uint32_t x = 0; x < w; ++x) {
+            const float cur_u = ((float)x + 0.5f) / (float)w;
+            const float ndc_x = cur_u * 2.0f - 1.0f;
+            float rx = ndc_x * tan_x, ry = ndc_y * tan_y, rz = 1.0f;
+            float inv = 1.0f / sqrtf(rx * rx + ry * ry + rz * rz);
+            rx *= inv; ry *= inv; rz *= inv;
+            const float qy = cp * ry - sp * rz;
+            const float qz = sp * ry + cp * rz;
+            const float dx = cy * rx + sy * qz;
+            const float dy = qy;
+            const float dz = -sy * rx + cy * qz;
+            const float old_u = ((dx / dz) / tan_x) * 0.5f + 0.5f;
+            const float old_v = ((dy / dz) / tan_y) * 0.5f + 0.5f;
+            const size_t p = (size_t)y * w + x;
+            mv[p * 2 + 0] = (old_u - cur_u) * (float)w;
+            mv[p * 2 + 1] = (old_v - cur_v) * (float)h;
+            bool in_char = has_char &&
+                (cur_u >= 0.40f && cur_u <= 0.60f &&
+                 cur_v >= 0.35f && cur_v <= 0.80f);
+            depth[p] = ndc_depth_from_z(in_char ? fg_z : bg_z,
+                                        near_p, far_p, true);
+        }
+    }
+}
+
 static double interior_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h) {
     double mse = 0.0;
     size_t n = 0;
@@ -1835,18 +1875,28 @@ int main(void) {
             double tp_gpu_ms = (tcb.GPUEndTime - tcb.GPUStartTime) * 1000.0;
             [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
 
-            size_t fg_mismatches = 0, bg_leaks = 0, bg_cnt = 0;
+            size_t fg_mismatches = 0, fg_boundary_pixels = 0, fg_boundary_changed = 0;
+            size_t bg_leaks = 0, bg_cnt = 0;
             double bg_mse = 0.0;
             for (uint32_t y = 48; y < H - 48; ++y) {
                 for (uint32_t x = 48; x < W - 48; ++x) {
                     size_t i = (size_t)y * W + x;
                     bool in_char = (x >= cx0 && x < cx1 && y >= cy0 && y < cy1);
                     if (in_char) {
+                        bool interior = (x >= cx0 + 1 && x + 2 <= cx1 &&
+                                         y >= cy0 + 1 && y + 2 <= cy1);
+                        bool changed = false;
                         for (int c = 0; c < 3; ++c) {
                             if (abs((int)out_cpu[i * 4 + c] - (int)old_cpu[i * 4 + c]) > 1) {
-                                fg_mismatches++;
+                                changed = true;
                                 break;
                             }
+                        }
+                        if (interior) {
+                            if (changed) fg_mismatches++;
+                        } else {
+                            fg_boundary_pixels++;
+                            if (changed) fg_boundary_changed++;
                         }
                     } else {
                         // Exclude narrow 64px band directly behind the character where bg was occluded in old_cpu.
@@ -1865,13 +1915,417 @@ int main(void) {
                 }
             }
             double bg_psnr = bg_cnt ? 10.0 * log10((255.0 * 255.0) / (bg_mse / (double)bg_cnt)) : 99.0;
-            printf("  [v0.7 3rd-Person Foreground-Anchored Warp @ 1080p] gpu=%.3f ms | fg_mismatches=%zu (0=zero character shake!) | bg_char_leaks=%zu | bg_PSNR=%.2f dB\n",
-                   tp_gpu_ms, fg_mismatches, bg_leaks, bg_psnr);
-            if (fg_mismatches != 0 || bg_leaks != 0 || bg_psnr < 44.0) {
-                fprintf(stderr, "FAIL: v0.7 foreground-anchored warp check failed (fg_mis=%zu leaks=%zu bg_psnr=%.2f)\n",
-                        fg_mismatches, bg_leaks, bg_psnr);
+            printf("  [v0.8 3rd-Person Foreground-Anchored Warp + 2px Feather @ 1080p] gpu=%.3f ms | fg_interior_mismatches=%zu (0=zero character shake!) | fg_boundary_pixels=%zu feathered=%zu | bg_char_leaks=%zu | bg_PSNR=%.2f dB\n",
+                   tp_gpu_ms, fg_mismatches, fg_boundary_pixels, fg_boundary_changed,
+                   bg_leaks, bg_psnr);
+            if (fg_mismatches != 0 || fg_boundary_changed == 0 ||
+                bg_leaks != 0 || bg_psnr < 44.0) {
+                fprintf(stderr, "FAIL: v0.8 foreground-anchored warp check failed (fg_int_mis=%zu boundary_changed=%zu/%zu leaks=%zu bg_psnr=%.2f)\n",
+                        fg_mismatches, fg_boundary_changed, fg_boundary_pixels, bg_leaks, bg_psnr);
                 return 16;
             }
+        }
+
+        // --- Test 14 (v0.8): Coupled x10 Zero-Holdback Extrapolation + Residual Warp ---
+        {
+            const double real_period_ms = 1000.0 / 30.0;
+            const double subframe_ms = real_period_ms / 10.0; // 3.333 ms @ 300 FPS
+            const double theta_yaw_deg = 0.6;
+            const double theta_pitch_deg = 0.25;
+            const float theta_yaw = (float)(theta_yaw_deg * M_PI / 180.0);
+            const float theta_pitch = (float)(theta_pitch_deg * M_PI / 180.0);
+            const float aspect14 = (float)W / (float)H;
+
+            MetalReflexExtrapWarpInput ei;
+            memset(&ei, 0, sizeof(ei));
+            ei.width = W; ei.height = H;
+            ei.fov_y_rad = fov_y; ei.aspect = aspect14;
+            ei.extrap_obs_yaw_rad = theta_yaw;
+            ei.extrap_obs_pitch_rad = theta_pitch;
+            ei.max_overscan_zoom = 1.12f;
+
+            // Steady turn: live delta == alpha * extrap_obs => residual == 0.
+            double max_steady_deg = 0.0;
+            float steady_zoom_max = 1.0f;
+            for (int k = 1; k <= 9; ++k) {
+                const float alpha = (float)k / 10.0f;
+                ei.alpha = alpha;
+                ei.delta_yaw_rad = (float)((double)alpha * (double)theta_yaw);
+                ei.delta_pitch_rad = (float)((double)alpha * (double)theta_pitch);
+                MetalReflexWarpParams p14;
+                if (!metal_reflex_compute_extrap_residual_warp(ctx, &ei, &p14)) {
+                    fprintf(stderr, "FAIL: extrap residual rejected steady input\n");
+                    return 17;
+                }
+                const double ey = fabs((double)p14.delta_yaw_rad) * 180.0 / M_PI;
+                const double ep = fabs((double)p14.delta_pitch_rad) * 180.0 / M_PI;
+                if (ey > max_steady_deg) max_steady_deg = ey;
+                if (ep > max_steady_deg) max_steady_deg = ep;
+                if (p14.overscan_zoom > steady_zoom_max) steady_zoom_max = p14.overscan_zoom;
+            }
+            if (!(max_steady_deg < 0.01)) {
+                fprintf(stderr, "FAIL: steady-turn residual too large (%.5f deg)\n", max_steady_deg);
+                return 17;
+            }
+
+            // Sudden stop: live delta = 0 while extrapolation predicts alpha * theta.
+            double stop_overshoot_deg = 0.0;
+            for (int k = 1; k <= 9; ++k) {
+                const float alpha = (float)k / 10.0f;
+                ei.alpha = alpha;
+                ei.delta_yaw_rad = 0.0f;
+                ei.delta_pitch_rad = 0.0f;
+                MetalReflexWarpParams p14;
+                if (!metal_reflex_compute_extrap_residual_warp(ctx, &ei, &p14)) {
+                    fprintf(stderr, "FAIL: extrap residual rejected stop input\n");
+                    return 17;
+                }
+                const double corr_y = (double)p14.delta_yaw_rad * 180.0 / M_PI;
+                const double corr_p = (double)p14.delta_pitch_rad * 180.0 / M_PI;
+                const double oy = fabs((double)alpha * theta_yaw_deg + corr_y);
+                const double op = fabs((double)alpha * theta_pitch_deg + corr_p);
+                if (oy > stop_overshoot_deg) stop_overshoot_deg = oy;
+                if (op > stop_overshoot_deg) stop_overshoot_deg = op;
+            }
+            if (!(stop_overshoot_deg < 0.08)) {
+                fprintf(stderr, "FAIL: sudden-stop overshoot %.5f deg >= 0.08 deg\n",
+                        stop_overshoot_deg);
+                return 17;
+            }
+
+            // Hard reversal mid-frame at alpha_rev = 0.30 from +theta to -theta.
+            const double alpha_rev = 0.30;
+            const double rev_time_ms = alpha_rev * real_period_ms;
+            double reversal_latency_ms = -1.0;
+            double prev_disp_deg = 0.0;
+            double max_rev_err_deg = 0.0;
+            for (int k = 1; k <= 9; ++k) {
+                const double alpha = 0.1 * (double)k;
+                const double live_deg = (alpha <= alpha_rev)
+                    ? alpha * theta_yaw_deg
+                    : (2.0 * alpha_rev - alpha) * theta_yaw_deg;
+                ei.alpha = (float)alpha;
+                ei.delta_yaw_rad = (float)(live_deg * M_PI / 180.0);
+                ei.delta_pitch_rad = (float)(alpha * theta_pitch_deg * M_PI / 180.0);
+                MetalReflexWarpParams p14;
+                if (!metal_reflex_compute_extrap_residual_warp(ctx, &ei, &p14)) {
+                    fprintf(stderr, "FAIL: extrap residual rejected reversal input\n");
+                    return 17;
+                }
+                const double corr_y = (double)p14.delta_yaw_rad * 180.0 / M_PI;
+                const double corr_p = (double)p14.delta_pitch_rad * 180.0 / M_PI;
+                const double base_deg = alpha * theta_yaw_deg;
+                const double disp_deg = base_deg + corr_y;
+                const double live_p_deg = alpha * theta_pitch_deg;
+                const double disp_p_deg = live_p_deg + corr_p;
+                const double err = fmax(fabs(disp_deg - live_deg),
+                                        fabs(disp_p_deg - live_p_deg));
+                if (err > max_rev_err_deg) max_rev_err_deg = err;
+                if (alpha > alpha_rev && reversal_latency_ms < 0.0 &&
+                    disp_deg < prev_disp_deg - 1e-6) {
+                    reversal_latency_ms = alpha * real_period_ms - rev_time_ms;
+                }
+                prev_disp_deg = disp_deg;
+            }
+            if (reversal_latency_ms < 0.0 ||
+                reversal_latency_ms > subframe_ms + 1e-3) {
+                fprintf(stderr, "FAIL: reversal response latency %.3f ms > %.3f ms\n",
+                        reversal_latency_ms, subframe_ms);
+                return 17;
+            }
+
+            // Context-driven mode: derive live delta from calibrated live input ring
+            // and timestamped relative pointer delta ring.
+            MetalReflexConfig ectx_cfg = {
+                .max_frames_in_flight = 1,
+                .safety_margin_ms = 0.5,
+                .ema_alpha = 0.25,
+                .enable_frame_warp = false,
+                .target_fps = 0.0,
+            };
+            MetalReflexContext *ectx =
+                metal_reflex_create((__bridge void *)device, &ectx_cfg);
+            if (!ectx) {
+                fprintf(stderr, "FAIL: extrap context create\n");
+                return 17;
+            }
+            const double fdt = 1.0 / 30.0;
+            for (int i = 0; i < 20; ++i) {
+                const float measured_yaw = -1.8f * 0.8f * (float)fdt;
+                const float measured_pitch = 1.1f * 0.5f * (float)fdt;
+                metal_reflex_feed_camera_observation(
+                    ectx, 0.8f, 0.5f, measured_yaw, measured_pitch, fdt);
+            }
+            for (int k = 0; k <= 20; ++k) {
+                metal_reflex_record_live_input(ectx, 0.8f, 0.5f, (double)k * 0.001);
+            }
+            MetalReflexStats est;
+            metal_reflex_get_stats(ectx, &est);
+            const double exp_yaw = (double)est.learned_gain_yaw * 0.8 * 0.02 *
+                                   (double)est.camera_gain_confidence;
+            const double exp_pitch = (double)est.learned_gain_pitch * 0.5 * 0.02 *
+                                     (double)est.camera_gain_confidence;
+            MetalReflexExtrapWarpInput ci;
+            memset(&ci, 0, sizeof(ci));
+            ci.width = W; ci.height = H; ci.fov_y_rad = fov_y; ci.aspect = aspect14;
+            ci.alpha = 0.5f;
+            ci.extrap_obs_yaw_rad = (float)(exp_yaw / 0.5);
+            ci.extrap_obs_pitch_rad = (float)(exp_pitch / 0.5);
+            ci.use_context_input = true;
+            ci.frame_render_time_s = 0.0;
+            ci.present_time_s = 0.02;
+            MetalReflexWarpParams cp14;
+            if (!metal_reflex_compute_extrap_residual_warp(ectx, &ci, &cp14)) {
+                fprintf(stderr, "FAIL: context extrap residual rejected\n");
+                metal_reflex_destroy(ectx);
+                return 17;
+            }
+            const double ctx_ring_err_deg = fmax(
+                fabs((double)cp14.delta_yaw_rad) * 180.0 / M_PI,
+                fabs((double)cp14.delta_pitch_rad) * 180.0 / M_PI);
+            if (!(ctx_ring_err_deg < 0.01)) {
+                fprintf(stderr, "FAIL: context input-ring residual %.5f deg\n",
+                        ctx_ring_err_deg);
+                metal_reflex_destroy(ectx);
+                return 17;
+            }
+
+            const double true_rad_per_px = 0.0005;
+            double mt = 1.0;
+            for (int f = 0; f < 26; ++f) {
+                const double dm = 40.0;
+                metal_reflex_record_relative_delta(ectx, dm, 0.0, mt);
+                const double obs_yaw = (f >= 2) ? dm * true_rad_per_px : 0.0;
+                metal_reflex_on_real_frame_observed(
+                    ectx, (float)obs_yaw, 0.0f, fdt);
+                mt += fdt;
+            }
+            const double rt = 2.0, pt = 2.005;
+            metal_reflex_record_relative_delta(ectx, 0.0, 0.0, rt);
+            metal_reflex_record_relative_delta(ectx, 25.0, 0.0, pt);
+            metal_reflex_get_stats(ectx, &est);
+            if (!est.mouse_calib_locked) {
+                fprintf(stderr, "FAIL: context mouse calibration did not lock\n");
+                metal_reflex_destroy(ectx);
+                return 17;
+            }
+            const double exp_yaw2 =
+                (double)est.learned_gain_yaw * 0.8 * (pt - rt) *
+                    (double)est.camera_gain_confidence +
+                25.0 * (double)est.mouse_rad_per_count_x;
+            const double exp_pitch2 =
+                (double)est.learned_gain_pitch * 0.5 * (pt - rt) *
+                (double)est.camera_gain_confidence;
+            MetalReflexExtrapWarpInput mi14;
+            memset(&mi14, 0, sizeof(mi14));
+            mi14.width = W; mi14.height = H;
+            mi14.fov_y_rad = fov_y; mi14.aspect = aspect14;
+            mi14.alpha = 0.5f;
+            mi14.extrap_obs_yaw_rad = (float)(exp_yaw2 / 0.5);
+            mi14.extrap_obs_pitch_rad = (float)(exp_pitch2 / 0.5);
+            mi14.use_context_input = true;
+            mi14.frame_render_time_s = rt;
+            mi14.present_time_s = pt;
+            MetalReflexWarpParams mp14;
+            if (!metal_reflex_compute_extrap_residual_warp(ectx, &mi14, &mp14)) {
+                fprintf(stderr, "FAIL: context mouse extrap residual rejected\n");
+                metal_reflex_destroy(ectx);
+                return 17;
+            }
+            const double ctx_mouse_err_deg = fmax(
+                fabs((double)mp14.delta_yaw_rad) * 180.0 / M_PI,
+                fabs((double)mp14.delta_pitch_rad) * 180.0 / M_PI);
+            if (!(ctx_mouse_err_deg < 0.01)) {
+                fprintf(stderr, "FAIL: context mouse residual %.5f deg\n",
+                        ctx_mouse_err_deg);
+                metal_reflex_destroy(ectx);
+                return 17;
+            }
+            metal_reflex_destroy(ectx);
+
+            // Invalid input checks.
+            MetalReflexWarpParams bp14;
+            MetalReflexExtrapWarpInput badi = ei;
+            badi.width = 0;
+            if (metal_reflex_compute_extrap_residual_warp(ctx, NULL, &bp14) ||
+                metal_reflex_compute_extrap_residual_warp(ctx, &badi, &bp14)) {
+                fprintf(stderr, "FAIL: extrap residual accepted invalid input\n");
+                return 17;
+            }
+
+            // GPU: residual warp (sudden-stop alpha=0.9) with foreground character lock.
+            MetalReflexExtrapWarpInput gi14;
+            memset(&gi14, 0, sizeof(gi14));
+            gi14.width = W; gi14.height = H;
+            gi14.fov_y_rad = fov_y; gi14.aspect = aspect14;
+            gi14.alpha = 0.9f;
+            gi14.delta_yaw_rad = 0.0f;
+            gi14.delta_pitch_rad = 0.0f;
+            gi14.extrap_obs_yaw_rad = theta_yaw;
+            gi14.extrap_obs_pitch_rad = theta_pitch;
+            gi14.near_plane = near_plane;
+            gi14.far_plane = far_plane;
+            gi14.depth_reversed_z = true;
+            gi14.has_depth = true;
+            gi14.foreground_lock_depth_m = 4.0f;
+            MetalReflexWarpParams gwp14;
+            if (!metal_reflex_compute_extrap_residual_warp(ctx, &gi14, &gwp14)) {
+                fprintf(stderr, "FAIL: GPU residual params rejected\n");
+                return 17;
+            }
+            id<MTLCommandBuffer> gcb14 = [queue commandBuffer];
+            if (!metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)gcb14,
+                    (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                    (__bridge void *)tex_out, &gwp14)) {
+                fprintf(stderr, "FAIL: GPU residual warp encode failed\n");
+                return 17;
+            }
+            [gcb14 commit];
+            [gcb14 waitUntilCompleted];
+            const double residual_gpu_ms =
+                (gcb14.GPUEndTime - gcb14.GPUStartTime) * 1000.0;
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            const uint32_t fgcx0 = W / 2 - 120, fgcx1 = W / 2 + 120;
+            const uint32_t fgcy0 = H / 2 - 200, fgcy1 = H / 2 + 240;
+            size_t fg14_interior_mismatches = 0, fg14_interior_pixels = 0;
+            size_t fg14_bg_leaks = 0, fg14_bg_changed = 0;
+            for (uint32_t y = 48; y < H - 48; ++y) {
+                for (uint32_t x = 48; x < W - 48; ++x) {
+                    const size_t i = (size_t)y * W + x;
+                    const bool in_char =
+                        (x >= fgcx0 && x < fgcx1 && y >= fgcy0 && y < fgcy1);
+                    if (in_char) {
+                        const bool interior =
+                            (x >= fgcx0 + 2 && x + 3 <= fgcx1 &&
+                             y >= fgcy0 + 2 && y + 3 <= fgcy1);
+                        if (!interior) continue;
+                        fg14_interior_pixels++;
+                        for (int c = 0; c < 3; ++c) {
+                            if (abs((int)out_cpu[i * 4 + c] -
+                                    (int)old_cpu[i * 4 + c]) > 1) {
+                                fg14_interior_mismatches++;
+                                break;
+                            }
+                        }
+                    } else {
+                        if (out_cpu[i * 4 + 0] > 195 &&
+                            out_cpu[i * 4 + 1] < 60 &&
+                            out_cpu[i * 4 + 2] < 60) {
+                            fg14_bg_leaks++;
+                        }
+                        if (out_cpu[i * 4 + 0] != old_cpu[i * 4 + 0] ||
+                            out_cpu[i * 4 + 1] != old_cpu[i * 4 + 1]) {
+                            fg14_bg_changed++;
+                        }
+                    }
+                }
+            }
+            printf("  [v0.8 Coupled x10 Extrapolation 30->300 FPS (%.3f ms/subframe)] steady_residual=%.5f deg | stop_overshoot=%.5f deg | reversal_latency=%.3f ms (<=1 subframe) | max_rev_err=%.5f deg | ctx_ring_err=%.5f deg ctx_mouse_err=%.5f deg | GPU residual+fg_lock=%.3f ms interior_mismatches=%zu/%zu bg_leaks=%zu bg_changed=%zu\n",
+                   subframe_ms, max_steady_deg, stop_overshoot_deg,
+                   reversal_latency_ms, max_rev_err_deg,
+                   ctx_ring_err_deg, ctx_mouse_err_deg,
+                   residual_gpu_ms, fg14_interior_mismatches,
+                   fg14_interior_pixels, fg14_bg_leaks, fg14_bg_changed);
+            if (fg14_interior_mismatches != 0 || fg14_bg_leaks != 0 ||
+                fg14_interior_pixels < 50000 || fg14_bg_changed < 10000) {
+                fprintf(stderr, "FAIL: v0.8 GPU residual fg-lock check failed (mis=%zu leaks=%zu changed=%zu)\n",
+                        fg14_interior_mismatches, fg14_bg_leaks, fg14_bg_changed);
+                return 17;
+            }
+            (void)steady_zoom_max;
+        }
+
+        // --- Test 15 (v0.8): Auto Foreground-Lock Depth Detection in MV Estimator ---
+        {
+            const float near15 = 0.1f, far15 = 100.0f;
+            const float est_fov15 = 65.0f * (float)M_PI / 180.0f;
+            const float est_aspect15 = (float)W / (float)H;
+            float *mv15_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+            float *md15_cpu = malloc((size_t)W * H * sizeof(float));
+            if (!mv15_cpu || !md15_cpu) {
+                fprintf(stderr, "FAIL: Test 15 allocation\n");
+                return 18;
+            }
+            MTLTextureDescriptor *mv15_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:W height:H mipmapped:NO];
+            mv15_desc.usage = MTLTextureUsageShaderRead;
+            mv15_desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex_mv15 = [device newTextureWithDescriptor:mv15_desc];
+            id<MTLTexture> tex_md15 = [device newTextureWithDescriptor:depth_desc];
+            if (!tex_mv15 || !tex_md15) {
+                fprintf(stderr, "FAIL: Test 15 texture allocation\n");
+                return 18;
+            }
+            const float scale_x15 = 1.0f / (float)W;
+            const float scale_y15 = 1.0f / (float)H;
+
+            // Scene A: 3rd-person central character at z=2.0 m over z=20.0 m background.
+            render_mv_scene(mv15_cpu, md15_cpu, W, H,
+                            1.5f * (float)M_PI / 180.0f,
+                            -0.5f * (float)M_PI / 180.0f,
+                            est_fov15, est_aspect15, true, 2.0f, 20.0f,
+                            near15, far15);
+            [tex_mv15 replaceRegion:region mipmapLevel:0
+                          withBytes:mv15_cpu bytesPerRow:W * 8];
+            [tex_md15 replaceRegion:region mipmapLevel:0
+                          withBytes:md15_cpu bytesPerRow:W * 4];
+            float yawA = 0.0f, pitchA = 0.0f;
+            id<MTLCommandBuffer> cb15A = [queue commandBuffer];
+            if (!metal_reflex_measure_camera_from_mv(
+                    ctx, (__bridge void *)cb15A, (__bridge void *)tex_mv15,
+                    (__bridge void *)tex_md15, W, H, scale_x15, scale_y15,
+                    est_fov15, est_aspect15, true, &yawA, &pitchA)) {
+                fprintf(stderr, "FAIL: Test 15 Scene A MV estimator\n");
+                return 18;
+            }
+            const float cutA = metal_reflex_get_suggested_fg_lock_depth(
+                ctx, near15, far15, true);
+            MetalReflexStats st15A;
+            metal_reflex_get_stats(ctx, &st15A);
+
+            // Scene B: uniform background at z=20.0 m (no central character).
+            render_mv_scene(mv15_cpu, md15_cpu, W, H,
+                            1.5f * (float)M_PI / 180.0f,
+                            -0.5f * (float)M_PI / 180.0f,
+                            est_fov15, est_aspect15, false, 2.0f, 20.0f,
+                            near15, far15);
+            [tex_mv15 replaceRegion:region mipmapLevel:0
+                          withBytes:mv15_cpu bytesPerRow:W * 8];
+            [tex_md15 replaceRegion:region mipmapLevel:0
+                          withBytes:md15_cpu bytesPerRow:W * 4];
+            float yawB = 0.0f, pitchB = 0.0f;
+            id<MTLCommandBuffer> cb15B = [queue commandBuffer];
+            if (!metal_reflex_measure_camera_from_mv(
+                    ctx, (__bridge void *)cb15B, (__bridge void *)tex_mv15,
+                    (__bridge void *)tex_md15, W, H, scale_x15, scale_y15,
+                    est_fov15, est_aspect15, true, &yawB, &pitchB)) {
+                fprintf(stderr, "FAIL: Test 15 Scene B MV estimator\n");
+                return 18;
+            }
+            const float cutB = metal_reflex_get_suggested_fg_lock_depth(
+                ctx, near15, far15, true);
+            MetalReflexStats st15B;
+            metal_reflex_get_stats(ctx, &st15B);
+
+            printf("  [v0.8 Auto FG-Lock Depth Detection] Scene A (char z=2.0 m / bg z=20.0 m): cutoff=%.4f m (need 2.1..3.5 m) suggested_ndc=%.6f depth_m=%.4f | Scene B (uniform bg z=20.0 m): cutoff=%.4f m (need 0.0) suggested_ndc=%.6f depth_m=%.4f\n",
+                   cutA, st15A.suggested_fg_lock_ndc, st15A.suggested_fg_lock_depth_m,
+                   cutB, st15B.suggested_fg_lock_ndc, st15B.suggested_fg_lock_depth_m);
+            if (!(cutA >= 2.1f && cutA <= 3.5f) ||
+                fabsf(st15A.suggested_fg_lock_depth_m - cutA) > 1e-5f ||
+                !(st15A.suggested_fg_lock_ndc > 0.0f)) {
+                fprintf(stderr, "FAIL: Test 15 Scene A cutoff %.4f m out of [2.1, 3.5]\n", cutA);
+                return 18;
+            }
+            if (cutB != 0.0f || st15B.suggested_fg_lock_depth_m != 0.0f ||
+                st15B.suggested_fg_lock_ndc != 0.0f) {
+                fprintf(stderr, "FAIL: Test 15 Scene B expected 0.0 m, got %.4f m\n", cutB);
+                return 18;
+            }
+            tex_mv15 = nil;
+            tex_md15 = nil;
+            free(mv15_cpu);
+            free(md15_cpu);
         }
 
         metal_reflex_destroy(ctx);

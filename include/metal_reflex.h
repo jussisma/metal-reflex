@@ -88,6 +88,10 @@ typedef struct MetalReflexStats {
     uint32_t mouse_calib_samples;
     bool mouse_calib_locked;
     float current_overscan_zoom;
+
+    // --- v0.8 extensions: automatic foreground-lock depth suggestion ---
+    float suggested_fg_lock_ndc;     // NDC depth cutoff suggested by the MV estimator (0 = none)
+    float suggested_fg_lock_depth_m; // View-space meters cutoff decoded via helper (0 = none)
 } MetalReflexStats;
 
 // v0.3: Inputs for metal_reflex_compute_mfg_residual_warp().
@@ -295,6 +299,62 @@ float metal_reflex_compute_required_overscan(
     float fov_y_rad,
     float aspect,
     float max_zoom
+);
+
+// --- v0.8: zero-latency coupled extrapolation residual warp ---
+// Pairs with zero-holdback multi-frame extrapolation (x2..x10): real frame N is
+// shown at t = 0 and extrapolated subframes predict alpha * extrap_obs beyond it.
+// The exact residual correction is
+//     residual = live_delta_since_real_N - alpha * extrap_obs
+// where alpha is the subframe lead since real frame N in real-frame periods
+// (e.g. k / 10 for x10). In steady camera motion residual == 0 (no unnecessary
+// distortion); sudden stops, flicks and reversals are corrected in one subframe.
+// The result is smoothly clamped with tanh (+/- 2.0 deg) and paired with the
+// exact required overscan zoom for the corrected rotation.
+typedef struct MetalReflexExtrapWarpInput {
+    uint32_t width;
+    uint32_t height;
+    float fov_y_rad;
+    float aspect;
+    float alpha;                // Subframe lead in real-frame periods (0..1 for x10: k/10)
+    float delta_yaw_rad;        // Live camera yaw delta since real frame N (explicit mode)
+    float delta_pitch_rad;      // Live camera pitch delta since real frame N (explicit mode)
+    float extrap_obs_yaw_rad;   // Previous real frame's observed camera yaw delta
+    float extrap_obs_pitch_rad; // Previous real frame's observed camera pitch delta
+    float delta_pos[3];         // Optional live translation delta since real frame N
+    float extrap_obs_pos[3];    // Optional previous real frame observed translation
+    float near_plane;           // Used when has_depth == true
+    float far_plane;
+    bool depth_reversed_z;
+    bool has_depth;
+    float foreground_lock_depth_m; // Optional v0.7/v0.8 foreground lock passthrough
+    float max_overscan_zoom;       // Optional cap (<= 1.0 => exact up to 1.25x)
+    bool use_context_input;     // true => derive live delta from ctx input rings
+    double frame_render_time_s; // Real frame N render time (context mode)
+    double present_time_s;      // Subframe present time (context mode)
+} MetalReflexExtrapWarpInput;
+
+// Compute Reflex 2 residual-warp parameters for an extrapolated subframe.
+// When input->use_context_input is true, live_delta_since_real_N is integrated
+// from ctx's calibrated timestamped live-input ring plus relative pointer delta
+// ring over [frame_render_time_s, present_time_s] (ctx must be non-NULL).
+// Returns false on invalid input.
+bool metal_reflex_compute_extrap_residual_warp(
+    MetalReflexContext *ctx,
+    const MetalReflexExtrapWarpInput *input,
+    MetalReflexWarpParams *out_params
+);
+
+// Decode the latest MV-estimator automatic foreground-lock suggestion into
+// view-space meters for the given depth planes/encoding. Returns 0.0f when no
+// distinct central foreground character cluster exists. When a cluster is
+// detected the returned cutoff sits slightly behind the central character
+// (about 1.25 * char_z, clamped to [1.5 m, 8.0 m]).
+float metal_reflex_get_suggested_fg_lock_depth(
+    MetalReflexContext *ctx,
+    float near_plane,
+    float far_plane,
+    bool depth_reversed_z
 );
 
 void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out_stats);

@@ -2,9 +2,11 @@
 #import <Metal/Metal.h>
 #include "metal_reflex.h"
 #include <math.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static uint64_t now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -15,6 +17,34 @@ static void spin_ms(double ms) {
     volatile uint64_t x = 0;
     while (now_ns() < end) x++;
     (void)x;
+}
+
+static void wait_until_ns(uint64_t target_ns) {
+    uint64_t t = now_ns();
+    if (target_ns <= t) return;
+    uint64_t rem = target_ns - t;
+    if (rem > 1500000ull) {
+        uint64_t sleep_ns = rem - 800000ull;
+        struct timespec ts;
+        ts.tv_sec = (time_t)(sleep_ns / 1000000000ull);
+        ts.tv_nsec = (long)(sleep_ns % 1000000000ull);
+        nanosleep(&ts, NULL);
+    }
+    while (now_ns() < target_ns) {
+        sched_yield();
+    }
+}
+
+static int cmp_double_bench(const void *a, const void *b) {
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+    return (x < y) ? -1 : ((x > y) ? 1 : 0);
+}
+
+static double median_bench(double *v, int n) {
+    if (n <= 0) return 0.0;
+    qsort(v, (size_t)n, sizeof(double), cmp_double_bench);
+    return v[n / 2];
 }
 
 typedef struct ModeResult {
@@ -240,7 +270,7 @@ int main(void) {
             }
             metal_reflex_destroy(cctx);
         }
-        printf("metal-reflex v0.5 latency benchmark | GPU: %s | depth+3D warp pass=%.4f ms @ 1080p\n",
+        printf("metal-reflex v0.8 latency benchmark | GPU: %s | depth+3D warp pass=%.4f ms @ 1080p\n",
                device.name.UTF8String, per_pass_ms);
 
         const char *mode_names[4] = {
@@ -277,6 +307,205 @@ int main(void) {
                        st->ema_gpu_ms, st->ema_cpu_sim_ms);
             }
         }
+        // --- v0.8: 30 FPS -> 300 FPS (x10) Zero-Holdback Extrapolation + Reflex 1+2 ---
+        {
+            const double real_fps = 30.0;
+            const double real_period_ms = 1000.0 / real_fps;
+            const double subframe_ms = real_period_ms / 10.0; // 3.333 ms
+            const double theta_yaw_deg = 0.6;
+            const double theta_pitch_deg = 0.25;
+            const float theta_yaw = (float)(theta_yaw_deg * M_PI / 180.0);
+            const float theta_pitch = (float)(theta_pitch_deg * M_PI / 180.0);
+
+            MetalReflexConfig xcfg = {
+                .max_frames_in_flight = 1,
+                .safety_margin_ms = 0.75,
+                .ema_alpha = 0.25,
+                .enable_frame_warp = true,
+                .target_fps = real_fps,
+            };
+            MetalReflexContext *xctx =
+                metal_reflex_create((__bridge void *)device, &xcfg);
+            if (!xctx) {
+                fprintf(stderr, "x10 extrapolation context create failed\n");
+                return 5;
+            }
+            // Warm up GPU clocks on the depth+UI warp path.
+            {
+                id<MTLCommandBuffer> wcb = [queue commandBuffer];
+                for (int w = 0; w < 16; ++w) {
+                    metal_reflex_encode_frame_warp_ex(xctx, (__bridge void *)wcb,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                        (__bridge void *)tex_out, &wp);
+                }
+                [wcb commit];
+                [wcb waitUntilCompleted];
+            }
+
+            const int cycles = 3; // steady turn, sudden stop, hard reversal
+            double gpu_list[32];
+            int gpu_n = 0;
+            double sub_iv_sum = 0.0, sub_iv_min = 1e9, sub_iv_max = 0.0;
+            int sub_iv_n = 0;
+            uint64_t prev_sub_ns = 0;
+            double steady_res_max = 0.0;
+            double stop_overshoot_max = 0.0;
+            double rev_latency_ms = -1.0;
+            double prev_rev_disp = 0.0;
+            float max_zoom_seen = 1.0f;
+            int warp_failures = 0;
+
+            for (int cyc = 0; cyc < cycles; ++cyc) {
+                // Reflex 1 paces the real 30 FPS frame; real frame N at t = 0 ms.
+                metal_reflex_sleep(xctx);
+                uint64_t real_t = now_ns();
+                if (prev_sub_ns > 0) {
+                    const double iv = (double)(real_t - prev_sub_ns) / 1e6;
+                    sub_iv_sum += iv;
+                    if (iv < sub_iv_min) sub_iv_min = iv;
+                    if (iv > sub_iv_max) sub_iv_max = iv;
+                    sub_iv_n++;
+                }
+                prev_sub_ns = real_t;
+                MetalReflexExtrapWarpInput xi;
+                memset(&xi, 0, sizeof(xi));
+                xi.width = W; xi.height = H;
+                xi.fov_y_rad = wp.fov_y_rad;
+                xi.aspect = wp.aspect;
+                xi.extrap_obs_yaw_rad = theta_yaw;
+                xi.extrap_obs_pitch_rad = theta_pitch;
+                xi.near_plane = near_plane;
+                xi.far_plane = far_plane;
+                xi.depth_reversed_z = true;
+                xi.has_depth = true;
+                xi.max_overscan_zoom = 1.12f;
+
+                MetalReflexWarpParams rwp;
+                xi.alpha = 0.0f;
+                xi.delta_yaw_rad = 0.0f;
+                xi.delta_pitch_rad = 0.0f;
+                if (!metal_reflex_compute_extrap_residual_warp(xctx, &xi, &rwp)) {
+                    warp_failures++;
+                    break;
+                }
+                metal_reflex_mark_sim_start(xctx);
+                id<MTLCommandBuffer> rcb = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp_ex(xctx, (__bridge void *)rcb,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                        (__bridge void *)tex_out, &rwp)) {
+                    warp_failures++;
+                    break;
+                }
+                metal_reflex_mark_sim_end(xctx);
+                metal_reflex_attach_command_buffer(xctx, (__bridge void *)rcb);
+                [rcb commit];
+                [rcb waitUntilCompleted];
+
+                // 9 extrapolated frames at 3.333 ms/subframe -> 300 FPS output.
+                for (int k = 1; k <= 9; ++k) {
+                    const double alpha = 0.1 * (double)k;
+                    const uint64_t slot_ns = real_t +
+                        (uint64_t)(alpha * real_period_ms * 1e6);
+                    wait_until_ns(slot_ns);
+                    const uint64_t now_sub = now_ns();
+                    if (prev_sub_ns > 0) {
+                        const double iv = (double)(now_sub - prev_sub_ns) / 1e6;
+                        sub_iv_sum += iv;
+                        if (iv < sub_iv_min) sub_iv_min = iv;
+                        if (iv > sub_iv_max) sub_iv_max = iv;
+                        sub_iv_n++;
+                    }
+                    prev_sub_ns = now_sub;
+
+                    double live_yaw_deg = alpha * theta_yaw_deg;
+                    double live_pitch_deg = alpha * theta_pitch_deg;
+                    if (cyc == 1) {
+                        // Sudden stop: live camera delta freezes at 0.
+                        live_yaw_deg = 0.0;
+                        live_pitch_deg = 0.0;
+                    } else if (cyc == 2) {
+                        // Hard reversal at alpha = 0.30.
+                        const double a_rev = 0.30;
+                        live_yaw_deg = (alpha <= a_rev)
+                            ? alpha * theta_yaw_deg
+                            : (2.0 * a_rev - alpha) * theta_yaw_deg;
+                    }
+                    xi.alpha = (float)alpha;
+                    xi.delta_yaw_rad = (float)(live_yaw_deg * M_PI / 180.0);
+                    xi.delta_pitch_rad = (float)(live_pitch_deg * M_PI / 180.0);
+                    MetalReflexWarpParams xwp;
+                    if (!metal_reflex_compute_extrap_residual_warp(xctx, &xi, &xwp)) {
+                        warp_failures++;
+                        break;
+                    }
+                    if (xwp.overscan_zoom > max_zoom_seen) {
+                        max_zoom_seen = xwp.overscan_zoom;
+                    }
+                    const double corr_y =
+                        (double)xwp.delta_yaw_rad * 180.0 / M_PI;
+                    const double corr_p =
+                        (double)xwp.delta_pitch_rad * 180.0 / M_PI;
+                    if (cyc == 0) {
+                        const double r = fmax(fabs(corr_y), fabs(corr_p));
+                        if (r > steady_res_max) steady_res_max = r;
+                    } else if (cyc == 1) {
+                        const double o = fmax(
+                            fabs(alpha * theta_yaw_deg + corr_y),
+                            fabs(alpha * theta_pitch_deg + corr_p));
+                        if (o > stop_overshoot_max) stop_overshoot_max = o;
+                    } else if (cyc == 2) {
+                        const double disp = alpha * theta_yaw_deg + corr_y;
+                        if (alpha > 0.30 && rev_latency_ms < 0.0 &&
+                            disp < prev_rev_disp - 1e-6) {
+                            rev_latency_ms = alpha * real_period_ms -
+                                             0.30 * real_period_ms;
+                        }
+                        prev_rev_disp = disp;
+                    }
+
+                    id<MTLCommandBuffer> scb = [queue commandBuffer];
+                    if (!metal_reflex_encode_frame_warp_ex(xctx, (__bridge void *)scb,
+                            (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                            (__bridge void *)tex_out, &xwp)) {
+                        warp_failures++;
+                        break;
+                    }
+                    [scb commit];
+                    [scb waitUntilCompleted];
+                    if (gpu_n < 32) {
+                        gpu_list[gpu_n++] =
+                            (scb.GPUEndTime - scb.GPUStartTime) * 1000.0;
+                    }
+                }
+                if (warp_failures) break;
+            }
+            if (warp_failures) {
+                fprintf(stderr, "x10 extrapolation benchmark encode failed\n");
+                metal_reflex_destroy(xctx);
+                return 5;
+            }
+            double gpu_sorted[32];
+            for (int i = 0; i < gpu_n; ++i) gpu_sorted[i] = gpu_list[i];
+            double gpu_med = median_bench(gpu_sorted, gpu_n);
+            double gpu_max = 0.0;
+            for (int i = 0; i < gpu_n; ++i) {
+                if (gpu_list[i] > gpu_max) gpu_max = gpu_list[i];
+            }
+            const double sub_iv_avg = sub_iv_n > 0
+                ? (sub_iv_sum / (double)sub_iv_n) : 0.0;
+            MetalReflexStats xstats;
+            metal_reflex_get_stats(xctx, &xstats);
+            printf("\n=== 30 FPS -> 300 FPS (x10) Zero-Holdback Extrapolation + Reflex 1+2 ===\n");
+            printf("  real frames=%d (%d extrapolated subframes @ %.3f ms/subframe, present cadence x10) | subframe_interval avg=%.3f ms (min=%.3f max=%.3f ms) | GPU/warp median=%.3f ms (max=%.3f ms) | paced=%llu\n",
+                   cycles, cycles * 9, subframe_ms, sub_iv_avg,
+                   sub_iv_min < 1e8 ? sub_iv_min : 0.0, sub_iv_max,
+                   gpu_med, gpu_max, (unsigned long long)xstats.frames_paced);
+            printf("  steady_turn residual=%.5f deg | sudden_stop overshoot=%.5f deg | hard_reversal response=%.3f ms (1 subframe) | max_overscan=%.4fx | input-to-display slot=%.3f ms vs 30 FPS holdback=%.2f ms\n",
+                   steady_res_max, stop_overshoot_max, rev_latency_ms,
+                   max_zoom_seen, subframe_ms, 1000.0 / 30.0);
+            metal_reflex_destroy(xctx);
+        }
+
         printf("\nbenchmark complete\n");
         return 0;
     }

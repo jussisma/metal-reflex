@@ -1,4 +1,4 @@
-# Engineering Chronicle — `metal-reflex` v0.1 → v0.6
+# Engineering Chronicle — `metal-reflex` v0.1 → v0.8
 
 All measurements below are real runs on **Apple M4 Max**, macOS, headless (`make test` / `make bench`; no GUI windows). GPU timings are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians unless noted. Benchmarks and latency traces vary slightly with GPU clock state and OS scheduling; representative captured outputs are recorded verbatim. The test executable itself completes in ~1.4 s (headless, brief GPU work).
 
@@ -316,3 +316,79 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 
 **Verification (`REFLEX_SHARED_GPU=1 ./build/test_reflex_gpu`, Apple M4 Max, 1080p, universal `x86_64 arm64`)**
 - **Test 13 — 3rd-Person Foreground-Anchored Warp (`2.5°` yaw, `-0.5°` pitch, `z_fg = 2 m`, `z_bg = 20 m`, `lock = 4 m`):** `fg_mismatches = 0` (0/105,600 character pixels moved), `bg_char_leaks = 0`, `bg_PSNR = 46.97 dB`. All 13 GPU tests PASS.
+
+---
+
+## v0.8.0 — Coupled x10 Zero-Holdback Extrapolation, Auto FG-Lock Depth Detection & 2px Silhouette Feathering (2026-12-15)
+
+**Scope**
+- **Coupled extrapolation residual warp (`include/metal_reflex.h`, `src/metal_reflex.m`):** added `MetalReflexExtrapWarpInput` and `metal_reflex_compute_extrap_residual_warp(ctx, input, out_params)`. Computes exact residual `live_delta_since_real_N - alpha * extrap_obs` (explicit delta fields or context calibrated live-input ring + timestamped relative-mouse ring when `use_context_input = true`), `tanh`-clamped to `±2.0°`, forwards depth/foreground-lock fields, and computes exact required overscan zoom via `metal_reflex_compute_required_overscan()`.
+- **Automatic central foreground character depth detection (`shaders/reflex_warp.metal`, `src/metal_reflex.m`):** `reflex_estimate_camera_mv` now inspects the central 30% viewport window (`uv.x in [0.35, 0.65]`, `uv.y in [0.30, 0.85]`) using a threadgroup nearness histogram (zero extra GPU pass). Extended `ReflexMvResult` to 40 bytes (`center_nearness_p80`, `suggested_fg_lock_ndc`; `_Static_assert` aligned between Objective-C and MSL). Exposed `suggested_fg_lock_ndc` / `suggested_fg_lock_depth_m` in `MetalReflexStats` and added `metal_reflex_get_suggested_fg_lock_depth(ctx, near_plane, far_plane, depth_reversed_z)` returning a cutoff ~`1.25 * char_z` clamped to `[1.5 m, 8.0 m]`, or `0.0 m` when no distinct central foreground cluster exists.
+- **Soft 2-pixel silhouette feathering:** foreground-lock path computes 3x3 foreground coverage; deep interior pixels keep the bit-exact locked fast path while 1-2 px boundary pixels blend a coverage-weighted foreground color over the warped background (`fg_alpha = fg_taps / 9`), removing 1-px staircase aliasing with 0 interior mismatches and 0 background color leaks.
+- **Tests & bench:** Test 14 (coupled x10 `30→300 FPS` steady turn / sudden stop / hard reversal + context rings + GPU foreground-lock residual warp), Test 15 (auto FG-lock depth detection Scenes A/B). `tools/reflex_bench.m` banner updated to `v0.8` and new 30 FPS → 300 FPS (`x10`) zero-holdback extrapolation + Reflex 1+2 cadence section added.
+- **Docs:** [ADR-006](ADR/ADR-006-coupled-x10-extrapolation-and-auto-fg-lock.md), this chronicle entry.
+
+**`make clean && REFLEX_SHARED_GPU=1 make test` — Apple M4 Max (real final-run capture)**
+
+| Check | Real result |
+|---|---|
+| Build | `-Wall -Wextra -Werror`, **0 warnings / 0 errors** |
+| Universal dylib | `lipo -info build/libmetal_reflex.dylib` → **x86_64 arm64** |
+| Rotational warp @ 1080p | GPU median **0.059 ms** (max 0.059 ms); **22.97 → 57.21 dB** (+34.24 dB) |
+| Depth+UI 3D warp @ 1080p | GPU median **0.189 ms**; world **56.72 dB** (unwarped 11.44 dB, +45.28 dB); UI opaque **110,304**, mismatches **0**; world pixels changed **1,963,295** |
+| Reflex 1 pacing | naive_3q **3.24 ms** → reflex_1q **0.80 ms**; saved **2.44 ms** (**75.3 %**) |
+| Reflex 1 stats | `ema_cpu=0.012`, `p90_cpu=0.013`; `ema_gpu=0.678`, `p90_gpu=0.679`; `in→submit=0.012`, `submit→gpu_done=0.779`, `in→gpu_done=0.791 ms`; `paced=12`, `warped=602` |
+| `target_fps=120` cap sanity | avg **9.968 ms** (target 8.333 ms; min 8.334, max 11.214; span 109.65 ms); `p90_cpu=0.200 ms` |
+| Mode OFF | p50 **6.723 ms**, p95 **6.762 ms**, p99 **6.790 ms**, min **2.713 ms** (`ema_gpu=2.238`, `p90_gpu=2.255`, `ema_cpu=0.380`) |
+| Mode ON | p50 **3.887 ms**, p95 **3.964 ms**, p99 **3.983 ms**, min **2.707 ms** (`ema_gpu=2.255`, `p90_gpu=2.272`, `ema_cpu=0.380`) |
+| Mode ON_PLUS_BOOST | p50 **2.768 ms**, p95 **2.805 ms**, p99 **2.857 ms**, min **2.719 ms** (`ema_gpu=2.256`, `p90_gpu=2.261`, `ema_cpu=0.382`) |
+| Mode ULTRA_LOW_LATENCY | p50 **2.720 ms**, p95 **2.749 ms**, p99 **2.753 ms**, min **2.705 ms** (`ema_gpu=2.248`, `p90_gpu=2.271`, `ema_cpu=0.381`) |
+| Mode summary | OFF→ON saved p50 **2.836 ms**, p95 **2.798 ms**, p99 **2.807 ms**; ON→BOOST p50 delta **1.119 ms**; ON→ULTRA p50 delta **1.166 ms** |
+| MFG residual warp @ t=0.50 | unwarped **23.32 dB** → warped **56.47 dB** (+33.15 dB) |
+| Foreground-protected warp @ 1080p | GPU median **0.093 ms**; background **1,899,322**, colour leaks **27**; foreground interior PSNR **99.00 dB** (full 24.40 dB); disoccluded samples **58,878**, silhouette PSNR **33.42 dB** |
+| MFG + Reflex 2 x4 cadence (30 → 120 FPS) | real-frame interval avg **34.20 ms** (target 33.33; min 33.33, max 34.74) over 7 paced frames; 21 warps; UI opaque **110,304**, mismatches **0**; median GPU/warp **t=0.25: 0.104 ms**, **t=0.50: 0.104 ms**, **t=0.75: 0.105 ms** (max 0.110 ms); PSNR **t=0.25: 55.48 dB**, **t=0.50: 54.93 dB**, **t=0.75: 55.40 dB** |
+| Test 9 — MV camera estimator @ 1080p | GPU median **0.0233 ms** (32×18 grid), yaw **2.500°** (true 2.500°, err **0.00 %**), pitch **-1.500°** (true -1.500°, err **0.00 %**); async `ok`, err **0.00 % / 0.00 %** |
+| Test 10 — online gain calibration + continuous warp | learned yaw **-2.4010** (true -2.40, err **0.04 %**), pitch **1.6002** (true 1.60, err **0.01 %**), confidence **0.946**; angles `[1.3508, 2.5745, 3.5938, 4.3923]°`, **0 backward steps**, **max jitter 0.00000°** |
+| Test 11 — overscan + mirrored-blur guard | `req_zoom = 1.0908×`; `src_hgrad = 0.165` → `overscan = 0.166`, `mirrored = 0.238` |
+| Test 12 — lead-buffer control law | `calib_err = 0.00%`, `locked = 1`; `max_backward_jump = 0.0390°`; onset **16.7 ms**; `max_overscan = 1.0464×`; `rest_warp = 0.0000°` |
+| **Test 13 — 3rd-person fg lock + 2px feather @ 1080p** | GPU **0.147 ms**; `fg_interior_mismatches = 0`; `fg_boundary_pixels = 1356`, `feathered = 1356`; `bg_char_leaks = 0`; `bg_PSNR = 46.97 dB` |
+| **Test 14 — coupled x10 extrapolation (30→300 FPS, 3.333 ms/subframe)** | `steady_residual = 0.00000°`; `stop_overshoot = 0.01275°`; `reversal_latency = 3.333 ms` (1 subframe); `max_rev_err = 0.02957°`; `ctx_ring_err = 0.00000°`; `ctx_mouse_err = 0.00000°`; GPU residual+fg_lock **0.145 ms**; `interior_mismatches = 0/102896`; `bg_leaks = 0`; `bg_changed = 1,623,476` |
+| **Test 15 — auto FG-lock depth detection** | Scene A (`char z=2.0 m / bg z=20.0 m`): cutoff **2.4985 m** (`suggested_ndc = 0.039062`, `depth_m = 2.4985`); Scene B (`uniform bg z=20.0 m`): cutoff **0.0000 m** (`suggested_ndc = 0.000000`, `depth_m = 0.0000`) |
+
+**`make bench` v0.8 (real captured run)** — `depth+3D warp pass = 0.0858 ms @ 1080p`
+
+**Controlled 30 FPS workload** (budget 33.33 ms; measured 33.36 ms GPU/frame; 379 warp passes; 24 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 99.910 | 100.017 | 100.085 | 34.104 | 33.34 | 33.350 | 0.634 |
+| ON | 34.609 | 35.029 | 35.059 | 34.445 | 38.91 | 33.820 | 0.634 |
+| ON_PLUS_BOOST | 35.132 | 35.242 | 35.337 | 34.602 | 39.68 | 34.013 | 0.631 |
+| ULTRA_LOW_LAT | 34.774 | 35.315 | 35.319 | 34.699 | 38.07 | 34.079 | 0.643 |
+
+**Controlled 60 FPS workload** (budget 16.67 ms; measured 16.67 ms GPU/frame; 190 warp passes; 36 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 51.201 | 51.369 | 51.377 | 17.777 | 17.10 | 17.077 | 0.571 |
+| ON | 17.765 | 19.040 | 19.235 | 17.670 | 19.01 | 17.050 | 0.566 |
+| ON_PLUS_BOOST | 17.818 | 18.430 | 18.531 | 17.697 | 20.39 | 17.102 | 0.575 |
+| ULTRA_LOW_LAT | 17.776 | 18.267 | 18.333 | 17.709 | 20.69 | 17.048 | 0.568 |
+
+**30 FPS → 300 FPS (`x10`) Zero-Holdback Extrapolation + Reflex 1+2** (3 real frames, 27 extrapolated subframes @ 3.333 ms/subframe)
+
+| Metric | `make bench` capture | `./build/reflex_bench` capture |
+|---|---|---|
+| subframe interval avg (min / max) | **3.346 ms** (2.957 / 3.710 ms) | **3.355 ms** (2.970 / 3.708 ms) |
+| GPU/warp median (max) | **0.094 ms** (0.095 ms) | **0.096 ms** (0.112 ms) |
+| steady-turn residual | **0.00000°** | **0.00000°** |
+| sudden-stop overshoot | **0.01275°** | **0.01275°** |
+| hard-reversal response | **3.333 ms** (1 subframe) | **3.333 ms** (1 subframe) |
+| max overscan | **1.0261×** | **1.0261×** |
+| paced real frames | 3 | 3 |
+
+**Observations**
+- The x10 extrapolation path adds zero distortion during steady turns (`0.00000°` residual) while correcting sudden-stop overshoot to `0.01275°` (tanh saturation residual) and hard reversals in exactly 1 subframe (`3.333 ms`), a 10× improvement over the `33.33 ms` real-frame holdback interval.
+- Auto foreground-lock detection adds no GPU pass (`reflex_estimate_camera_mv` stays at `0.0233 ms` median) and cleanly separates a `2.0 m` central character from a `20.0 m` background with a `2.4985 m` cutoff (~`1.25 × 2.0 m`), while reporting `0.0 m` for uniform backgrounds.
+- Soft 3×3 coverage feathering anti-aliases all `1356` boundary pixels of the synthetic character box with `0` interior mismatches and `0` background color leaks; background PSNR is unchanged at `46.97 dB`.
+- Both `make bench` and the subsequent `./build/reflex_bench` run agree on accuracy/cadence metrics; controlled 30/60 FPS tables vary slightly with GPU clock state as before.

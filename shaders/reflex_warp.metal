@@ -89,15 +89,36 @@ kernel void reflex_frame_warp(
 
     const float2 inv_size = 1.0f / float2((float)u.width, (float)u.height);
     float2 uv = (float2(gid) + 0.5f) * inv_size;
+    const int2 ddims = int2((int)depth_in.get_width(), (int)depth_in.get_height());
 
-    // v0.7 foreground-anchored lock (3rd-person avatar / 1st-person viewmodel):
-    // pixels closer than fg_lock_depth_m remain 100% locked to their screen anchor
-    // so camera reprojection never drags or shakes a centered foreground character.
+    // v0.7/v0.8 foreground-anchored lock (3rd-person avatar / 1st-person viewmodel):
+    // pixels closer than fg_lock_depth_m stay locked to their screen anchor while
+    // camera reprojection never drags or shakes a centered foreground character.
+    // v0.8: pixels on the 1-2 px foreground/background boundary compute a smooth
+    // 3x3 coverage alpha so the silhouette is anti-aliased instead of a 1-px
+    // staircase. Verified foreground interior pixels (coverage == 1) still take
+    // the bit-exact locked fast path.
     const bool fg_lock_on = (u.has_depth != 0u && u.fg_lock_depth_m > 0.0f);
+    bool fg_blend_active = false;
+    float fg_alpha = 0.0f;
+    float3 fg_rgb = float3(0.0f);
     if (fg_lock_on) {
-        const float z_here = reflex_decode_depth(reflex_read_depth(depth_in, uv), u);
-        if (z_here <= u.fg_lock_depth_m) {
-            float3 fg_rgb = color_in.sample(lin, uv).rgb;
+        const int2 fdp = clamp(
+            int2(floor(uv * float2((float)ddims.x, (float)ddims.y))),
+            int2(0, 0), ddims - 1);
+        int fg_taps = 0;
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
+                const float zq = reflex_decode_depth(
+                    reflex_read_depth_px(depth_in, q, ddims), u);
+                if (zq <= u.fg_lock_depth_m) fg_taps++;
+            }
+        }
+        fg_alpha = (float)fg_taps / 9.0f;
+        if (fg_alpha >= 0.99999f) {
+            // Deep foreground interior: 100% screen-anchored bit-exact fast path.
+            float3 locked_rgb = color_in.sample(lin, uv).rgb;
             if (u.has_ui != 0u && gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
                 const float4 ui = ui_tex.read(gid);
                 if (ui.a >= 0.999999f) {
@@ -105,11 +126,32 @@ kernel void reflex_frame_warp(
                     return;
                 }
                 if (ui.a > 0.0f) {
-                    fg_rgb = ui.rgb * ui.a + fg_rgb * (1.0f - ui.a);
+                    locked_rgb = ui.rgb * ui.a + locked_rgb * (1.0f - ui.a);
                 }
             }
-            color_out.write(float4(fg_rgb, 1.0f), gid);
+            color_out.write(float4(locked_rgb, 1.0f), gid);
             return;
+        }
+        if (fg_taps > 0) {
+            // Boundary pixel: average the locked foreground colors over the
+            // foreground taps in the 3x3 neighborhood. The foreground layer is
+            // screen-anchored, so this is the anti-aliased foreground coverage
+            // contribution to be mixed over the warped background below.
+            float3 fg_sum = float3(0.0f);
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
+                    const float zq = reflex_decode_depth(
+                        reflex_read_depth_px(depth_in, q, ddims), u);
+                    if (zq <= u.fg_lock_depth_m) {
+                        const float2 quv = (float2(q) + 0.5f) /
+                                           float2((float)ddims.x, (float)ddims.y);
+                        fg_sum += color_in.sample(lin, quv).rgb;
+                    }
+                }
+            }
+            fg_rgb = fg_sum / (float)fg_taps;
+            fg_blend_active = true;
         }
     }
 
@@ -170,7 +212,6 @@ kernel void reflex_frame_warp(
     const bool oob = (old_uv.x < 0.0f || old_uv.x > 1.0f || old_uv.y < 0.0f || old_uv.y > 1.0f);
     const float2 clamped = clamp(old_uv, float2(0.0f), float2(1.0f));
 
-    const int2 ddims = int2((int)depth_in.get_width(), (int)depth_in.get_height());
     const int2 cpx = clamp(
         int2(floor(clamped * float2((float)ddims.x, (float)ddims.y))),
         int2(0, 0), ddims - 1);
@@ -331,6 +372,11 @@ kernel void reflex_frame_warp(
 
     float3 rgb = c.rgb;
 
+    // v0.8 soft 2-pixel silhouette feathering on the foreground/background boundary.
+    if (fg_blend_active) {
+        rgb = fg_rgb * fg_alpha + rgb * (1.0f - fg_alpha);
+    }
+
     // Crisp HUD/reticle/minimap overlay: 1:1 screen-space read AFTER the warp.
     if (u.has_ui != 0u) {
         if (gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
@@ -384,6 +430,8 @@ struct ReflexMvResult {
     float valid_fraction;
     uint valid_count;
     uint total_count;
+    float center_nearness_p80;
+    float suggested_fg_lock_ndc;
     uint pad0;
 };
 
@@ -431,12 +479,19 @@ kernel void reflex_estimate_camera_mv(
     threadgroup float4 s_red[REFLEX_MV_MAX_SAMPLES];
     threadgroup float s_red1[REFLEX_MV_MAX_SAMPLES];
     threadgroup atomic_uint s_hist[256];
+    threadgroup atomic_uint s_center_hist[256];
+    threadgroup atomic_uint s_center_count;
     threadgroup float s_params[4];
+    threadgroup float s_fg[2];
 
     const uint total = u.grid_cols * u.grid_rows;
     const uint tid = gid.y * u.grid_cols + gid.x;
     if (tid < 256u) {
         atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
+        atomic_store_explicit(&s_center_hist[tid], 0u, memory_order_relaxed);
+    }
+    if (tid == 0u) {
+        atomic_store_explicit(&s_center_count, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -462,6 +517,13 @@ kernel void reflex_estimate_camera_mv(
         if (depth_ok) {
             const uint bin = (uint)clamp((int)floor(nearness * 256.0f), 0, 255);
             atomic_fetch_add_explicit(&s_hist[bin], 1u, memory_order_relaxed);
+            // v0.8: collect the central 30% character window samples
+            // (uv.x in [0.35, 0.65], uv.y in [0.30, 0.85]).
+            if (uv.x >= 0.35f && uv.x <= 0.65f &&
+                uv.y >= 0.30f && uv.y <= 0.85f) {
+                atomic_fetch_add_explicit(&s_center_hist[bin], 1u, memory_order_relaxed);
+                atomic_fetch_add_explicit(&s_center_count, 1u, memory_order_relaxed);
+            }
         }
     }
 
@@ -492,11 +554,14 @@ kernel void reflex_estimate_camera_mv(
 
     if (tid == 0u) {
         float depth_threshold = 1.0e30f;
+        float center_p80 = 0.0f;
+        float suggested_ndc = 0.0f;
         if (u.has_depth != 0u) {
             uint depth_count = 0u;
             for (uint b = 0u; b < 256u; ++b) {
                 depth_count += atomic_load_explicit(&s_hist[b], memory_order_relaxed);
             }
+            float scene_median = 0.0f;
             if (depth_count > 0u) {
                 const uint target = (depth_count + 1u) / 2u;
                 uint cum = 0u;
@@ -508,11 +573,66 @@ kernel void reflex_estimate_camera_mv(
                         break;
                     }
                 }
-                const float median = ((float)median_bin + 0.5f) / 256.0f;
-                depth_threshold = median + fmax(0.25f * fabs(median), 0.0015f);
+                scene_median = ((float)median_bin + 0.5f) / 256.0f;
+                depth_threshold = scene_median +
+                    fmax(0.25f * fabs(scene_median), 0.0015f);
+            }
+
+            // v0.8: automatic central foreground character cluster detection
+            // (histogram-only, parallel sampling keeps the kernel <0.05 ms).
+            const uint ccount = atomic_load_explicit(
+                &s_center_count, memory_order_relaxed);
+            if (depth_count > 0u && ccount >= 8u) {
+                const uint p80_target = (uint)ceil(0.80f * (float)ccount);
+                const float gap = fmax(0.0015f, 0.25f * fabs(scene_median));
+                const float threshold = scene_median + gap;
+                int first_bin = (int)ceil(threshold * 256.0f - 0.5f);
+                if (first_bin < 0) first_bin = 0;
+                if (first_bin > 255) first_bin = 255;
+
+                uint cum = 0u;
+                uint p80_bin = 0u;
+                bool p80_found = false;
+                uint fg_count = 0u;
+                for (uint b = 0u; b < 256u; ++b) {
+                    const uint cnt = atomic_load_explicit(
+                        &s_center_hist[b], memory_order_relaxed);
+                    cum += cnt;
+                    if (!p80_found && cum >= p80_target) {
+                        p80_bin = b;
+                        p80_found = true;
+                    }
+                    if ((int)b >= first_bin) fg_count += cnt;
+                }
+                center_p80 = ((float)p80_bin + 0.5f) / 256.0f;
+                if (fg_count >= 5u &&
+                    (float)fg_count >= 0.05f * (float)ccount) {
+                    const uint med_target = (fg_count + 1u) / 2u;
+                    uint fcum = 0u;
+                    uint med_bin = (uint)first_bin;
+                    for (uint b = (uint)first_bin; b < 256u; ++b) {
+                        fcum += atomic_load_explicit(
+                            &s_center_hist[b], memory_order_relaxed);
+                        if (fcum >= med_target) {
+                            med_bin = b;
+                            break;
+                        }
+                    }
+                    const float char_nearness = ((float)med_bin + 0.5f) / 256.0f;
+                    if (char_nearness > threshold) {
+                        // Cutoff nearness ~= 1 / 1.25 of character nearness
+                        // (CLIP-space nearness ~= near_plane / z), decoded to raw
+                        // depth NDC for the configured depth encoding.
+                        const float cut_near = clamp(0.8f * char_nearness, 0.0f, 1.0f);
+                        suggested_ndc = (u.depth_reversed_z != 0u)
+                            ? cut_near : (1.0f - cut_near);
+                    }
+                }
             }
         }
         s_params[0] = depth_threshold;
+        s_fg[0] = suggested_ndc;
+        s_fg[1] = center_p80;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float depth_threshold = s_params[0];
@@ -589,6 +709,8 @@ kernel void reflex_estimate_camera_mv(
         out->valid_fraction = (total > 0u) ? ((float)out_count / (float)total) : 0.0f;
         out->valid_count = out_count;
         out->total_count = total;
+        out->center_nearness_p80 = s_fg[1];
+        out->suggested_fg_lock_ndc = s_fg[0];
         out->pad0 = 0u;
     }
 }

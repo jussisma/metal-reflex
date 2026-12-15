@@ -61,11 +61,13 @@ typedef struct ReflexMvResult {
     float valid_fraction;
     uint32_t valid_count;
     uint32_t total_count;
+    float center_nearness_p80;
+    float suggested_fg_lock_ndc;
     uint32_t pad0;
 } ReflexMvResult;
 
 _Static_assert(sizeof(ReflexMvUniforms) == 48, "MV estimator uniform layout must match MSL");
-_Static_assert(sizeof(ReflexMvResult) == 32, "MV estimator result layout must match MSL");
+_Static_assert(sizeof(ReflexMvResult) == 40, "MV estimator result layout must match MSL");
 
 #define REFLEX_WINDOW METAL_REFLEX_ROLLING_WINDOW
 #define REFLEX_LATENCY_WINDOW METAL_REFLEX_LATENCY_WINDOW
@@ -84,6 +86,12 @@ typedef struct ReflexInputSample {
     float x;
     float y;
 } ReflexInputSample;
+
+typedef struct ReflexRelSample {
+    double t;
+    double ax;
+    double ay;
+} ReflexRelSample;
 
 struct MetalReflexContext {
     id<MTLDevice> device;
@@ -186,6 +194,20 @@ struct MetalReflexContext {
 
     double smooth_overscan_zoom;
     double overscan_hold_until_s;
+
+    // v0.8: timestamped relative-delta ring for context-driven extrapolation.
+    ReflexRelSample rel_ring[REFLEX_INPUT_RING];
+    uint32_t rel_ring_head;
+    uint32_t rel_ring_count;
+
+    // v0.8: automatic foreground-lock suggestion from the MV estimator.
+    float suggested_fg_lock_ndc_raw;
+    float suggested_fg_lock_ndc;
+    float suggested_fg_lock_depth_m;
+    float fg_decode_near;
+    float fg_decode_far;
+    bool fg_decode_reversed;
+    bool fg_decode_planes_valid;
 };
 
 static uint64_t now_ns(void) {
@@ -780,6 +802,64 @@ bool metal_reflex_compute_mfg_residual_warp(
 }
 
 // ---------------------------------------------------------------------------
+// v0.8: automatic foreground-lock depth decode/encode helpers.
+// ---------------------------------------------------------------------------
+static float reflex_encode_depth_ndc_host(
+    float z, float n, float f, bool reversed
+) {
+    if (!isfinite(z) || !(z > 0.0f) || !isfinite(n) || !isfinite(f) ||
+        !(n > 0.0f) || !(f > n)) {
+        return 0.0f;
+    }
+    const float fn = f * n;
+    const float range = f - n;
+    const float d = reversed ? (fn / z - n) / range : (f - fn / z) / range;
+    return d;
+}
+
+static float reflex_decode_depth_ndc_host(
+    float d, float n, float f, bool reversed
+) {
+    if (!isfinite(d) || !isfinite(n) || !isfinite(f) ||
+        !(n > 0.0f) || !(f > n)) {
+        return 0.0f;
+    }
+    d = fminf(fmaxf(d, 0.0f), 1.0f);
+    const float fn = f * n;
+    const float range = f - n;
+    float denom = reversed ? (n + d * range) : (f - d * range);
+    denom = fmaxf(denom, 1e-6f);
+    return fn / denom;
+}
+
+// Must be called with ctx->lock held.
+static void reflex_apply_fg_suggestion_locked(MetalReflexContext *ctx, float raw_ndc) {
+    ctx->suggested_fg_lock_ndc_raw =
+        (isfinite(raw_ndc) && raw_ndc > 0.0f) ? raw_ndc : 0.0f;
+    if (!(ctx->suggested_fg_lock_ndc_raw > 0.0f)) {
+        ctx->suggested_fg_lock_ndc = 0.0f;
+        ctx->suggested_fg_lock_depth_m = 0.0f;
+        return;
+    }
+    ctx->suggested_fg_lock_ndc = ctx->suggested_fg_lock_ndc_raw;
+    ctx->suggested_fg_lock_depth_m = 0.0f;
+    if (ctx->fg_decode_planes_valid) {
+        float z = reflex_decode_depth_ndc_host(
+            ctx->suggested_fg_lock_ndc_raw, ctx->fg_decode_near,
+            ctx->fg_decode_far, ctx->fg_decode_reversed);
+        if (isfinite(z) && z > 0.0f) {
+            float cut = z;
+            if (cut < 1.5f) cut = 1.5f;
+            if (cut > 8.0f) cut = 8.0f;
+            ctx->suggested_fg_lock_depth_m = cut;
+            ctx->suggested_fg_lock_ndc = reflex_encode_depth_ndc_host(
+                cut, ctx->fg_decode_near, ctx->fg_decode_far,
+                ctx->fg_decode_reversed);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // v0.5: GPU camera-motion estimator from motion vectors.
 // ---------------------------------------------------------------------------
 static bool encode_mv_kernel(
@@ -914,6 +994,9 @@ bool metal_reflex_measure_camera_from_mv(
         memcpy(&r, result_buf.contents, sizeof(r));
         if (r.total_count == 0) return false;
         mv_result_to_rotation(&r, fov_y_rad, aspect, out_yaw_rad, out_pitch_rad);
+        pthread_mutex_lock(&ctx->lock);
+        reflex_apply_fg_suggestion_locked(ctx, r.suggested_fg_lock_ndc);
+        pthread_mutex_unlock(&ctx->lock);
         return true;
     }
 }
@@ -979,6 +1062,7 @@ bool metal_reflex_observe_mv_async(
                 ctx->observed_yaw_rad = yaw;
                 ctx->observed_pitch_rad = pitch;
                 ctx->observed_generation += 1;
+                reflex_apply_fg_suggestion_locked(ctx, r.suggested_fg_lock_ndc);
             }
             ctx->mv_slot_pending[slot] = false;
             pthread_mutex_unlock(&ctx->lock);
@@ -1133,6 +1217,27 @@ static double integrate_input_locked(
     return acc;
 }
 
+static double rel_accum_at_locked(
+    const MetalReflexContext *ctx,
+    double t,
+    bool x_axis
+) {
+    if (ctx->rel_ring_count == 0u) return 0.0;
+    const uint32_t count = ctx->rel_ring_count;
+    const uint32_t start =
+        (ctx->rel_ring_head + REFLEX_INPUT_RING - count) % REFLEX_INPUT_RING;
+    double val = 0.0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t idx = (start + i) % REFLEX_INPUT_RING;
+        if (ctx->rel_ring[idx].t <= t) {
+            val = x_axis ? ctx->rel_ring[idx].ax : ctx->rel_ring[idx].ay;
+        } else {
+            break;
+        }
+    }
+    return val;
+}
+
 bool metal_reflex_compute_continuous_warp(
     MetalReflexContext *ctx,
     double frame_render_time_s,
@@ -1270,6 +1375,19 @@ void metal_reflex_record_relative_delta(
     ctx->rel_accum_y += dy;
     if (isfinite(now_s) && (dx != 0.0 || dy != 0.0)) {
         ctx->rel_last_move_s = now_s;
+    }
+    if (isfinite(now_s)) {
+        double ts = now_s;
+        if (ctx->rel_ring_count > 0u) {
+            uint32_t last_idx =
+                (ctx->rel_ring_head + REFLEX_INPUT_RING - 1u) % REFLEX_INPUT_RING;
+            if (ts < ctx->rel_ring[last_idx].t) ts = ctx->rel_ring[last_idx].t;
+        }
+        ctx->rel_ring[ctx->rel_ring_head].t = ts;
+        ctx->rel_ring[ctx->rel_ring_head].ax = ctx->rel_accum_x;
+        ctx->rel_ring[ctx->rel_ring_head].ay = ctx->rel_accum_y;
+        ctx->rel_ring_head = (ctx->rel_ring_head + 1u) % REFLEX_INPUT_RING;
+        if (ctx->rel_ring_count < REFLEX_INPUT_RING) ctx->rel_ring_count += 1u;
     }
     pthread_mutex_unlock(&ctx->lock);
 }
@@ -1536,6 +1654,172 @@ bool metal_reflex_compute_lead_warp(
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v0.8: Zero-latency coupled extrapolation residual warp.
+// ---------------------------------------------------------------------------
+bool metal_reflex_compute_extrap_residual_warp(
+    MetalReflexContext *ctx,
+    const MetalReflexExtrapWarpInput *input,
+    MetalReflexWarpParams *out_params
+) {
+    if (!input || !out_params) return false;
+    if (input->width == 0 || input->height == 0) return false;
+    if (!isfinite(input->fov_y_rad) || !(input->fov_y_rad > 0.0f)) return false;
+    if (!isfinite(input->aspect) || !(input->aspect > 0.0f)) return false;
+    if (!isfinite(input->alpha)) return false;
+    if (!isfinite(input->extrap_obs_yaw_rad) ||
+        !isfinite(input->extrap_obs_pitch_rad)) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!isfinite(input->delta_pos[i]) ||
+            !isfinite(input->extrap_obs_pos[i])) {
+            return false;
+        }
+    }
+    if (input->has_depth) {
+        if (!isfinite(input->near_plane) || !isfinite(input->far_plane) ||
+            !(input->near_plane > 0.0f) ||
+            !(input->far_plane > input->near_plane)) {
+            return false;
+        }
+    }
+
+    double live_yaw = 0.0;
+    double live_pitch = 0.0;
+    if (input->use_context_input) {
+        if (!ctx) return false;
+        if (!isfinite(input->frame_render_time_s) ||
+            !isfinite(input->present_time_s)) {
+            return false;
+        }
+        pthread_mutex_lock(&ctx->lock);
+        double confidence = ctx->camera_gain_confidence;
+        if (!isfinite(confidence) || confidence < 0.0) confidence = 0.0;
+        if (confidence > 1.0) confidence = 1.0;
+        const double gain_yaw =
+            (ctx->camera_gain_samples_yaw > 0u) ? ctx->learned_gain_yaw : 0.0;
+        const double gain_pitch =
+            (ctx->camera_gain_samples_pitch > 0u) ? ctx->learned_gain_pitch : 0.0;
+        if (gain_yaw != 0.0 && confidence > 0.0) {
+            live_yaw += gain_yaw *
+                integrate_input_locked(ctx, input->frame_render_time_s,
+                                       input->present_time_s, true) * confidence;
+        }
+        if (gain_pitch != 0.0 && confidence > 0.0) {
+            live_pitch += gain_pitch *
+                integrate_input_locked(ctx, input->frame_render_time_s,
+                                       input->present_time_s, false) * confidence;
+        }
+        if (ctx->mouse_calib_samples >= 4u &&
+            input->present_time_s >= input->frame_render_time_s) {
+            const double conf_m = (ctx->mouse_calib_samples >= 8u)
+                ? 1.0 : ((double)ctx->mouse_calib_samples / 8.0);
+            const double dm_x = rel_accum_at_locked(
+                ctx, input->present_time_s, true) -
+                rel_accum_at_locked(ctx, input->frame_render_time_s, true);
+            const double dm_y = rel_accum_at_locked(
+                ctx, input->present_time_s, false) -
+                rel_accum_at_locked(ctx, input->frame_render_time_s, false);
+            live_yaw += dm_x * ctx->mouse_rad_per_count_x * conf_m;
+            live_pitch += dm_y * ctx->mouse_rad_per_count_y * conf_m;
+        }
+        pthread_mutex_unlock(&ctx->lock);
+    } else {
+        if (!isfinite(input->delta_yaw_rad) ||
+            !isfinite(input->delta_pitch_rad)) {
+            return false;
+        }
+        live_yaw = (double)input->delta_yaw_rad;
+        live_pitch = (double)input->delta_pitch_rad;
+    }
+
+    // Exact residual between the live camera pose since real frame N and the
+    // zero-holdback extrapolation prediction alpha * previous_observed_delta.
+    const double alpha = (double)input->alpha;
+    const double res_yaw = live_yaw - alpha * (double)input->extrap_obs_yaw_rad;
+    const double res_pitch = live_pitch - alpha * (double)input->extrap_obs_pitch_rad;
+
+    // Smooth +/- 2.0 degree saturation keeps extreme stops/flicks bounded while
+    // remaining effectively linear for sub-degree steady-state residuals.
+    const double max_res = 2.0 * M_PI / 180.0;
+    const double corr_yaw = max_res * tanh(res_yaw / max_res);
+    const double corr_pitch = max_res * tanh(res_pitch / max_res);
+
+    memset(out_params, 0, sizeof(*out_params));
+    out_params->width = input->width;
+    out_params->height = input->height;
+    out_params->fov_y_rad = input->fov_y_rad;
+    out_params->aspect = input->aspect;
+    out_params->delta_yaw_rad = (float)corr_yaw;
+    out_params->delta_pitch_rad = (float)corr_pitch;
+    for (int i = 0; i < 3; ++i) {
+        out_params->delta_pos[i] =
+            (float)((double)input->delta_pos[i] -
+                    alpha * (double)input->extrap_obs_pos[i]);
+    }
+    out_params->depth_reversed_z =
+        input->has_depth ? input->depth_reversed_z : false;
+    out_params->near_plane = input->has_depth ? input->near_plane : 0.0f;
+    out_params->far_plane = input->has_depth ? input->far_plane : 0.0f;
+    out_params->foreground_lock_depth_m =
+        (input->has_depth && isfinite(input->foreground_lock_depth_m) &&
+         input->foreground_lock_depth_m > 0.0f)
+            ? input->foreground_lock_depth_m : 0.0f;
+    float cap = (isfinite(input->max_overscan_zoom) &&
+                 input->max_overscan_zoom > 1.0f)
+        ? input->max_overscan_zoom : 1.25f;
+    if (cap > 1.25f) cap = 1.25f;
+    const float req_zoom = metal_reflex_compute_required_overscan(
+        (float)corr_yaw, (float)corr_pitch, input->fov_y_rad,
+        input->aspect, cap);
+    out_params->overscan_zoom = req_zoom;
+    out_params->auto_overscan = false;
+    out_params->max_overscan_zoom = cap;
+    return true;
+}
+
+float metal_reflex_get_suggested_fg_lock_depth(
+    MetalReflexContext *ctx,
+    float near_plane,
+    float far_plane,
+    bool depth_reversed_z
+) {
+    if (!ctx) return 0.0f;
+    if (!isfinite(near_plane) || !isfinite(far_plane) ||
+        !(near_plane > 0.0f) || !(far_plane > near_plane)) {
+        return 0.0f;
+    }
+    pthread_mutex_lock(&ctx->lock);
+    ctx->fg_decode_near = near_plane;
+    ctx->fg_decode_far = far_plane;
+    ctx->fg_decode_reversed = depth_reversed_z;
+    ctx->fg_decode_planes_valid = true;
+    const float raw = ctx->suggested_fg_lock_ndc_raw;
+    if (!(isfinite(raw) && raw > 0.0f)) {
+        ctx->suggested_fg_lock_ndc = 0.0f;
+        ctx->suggested_fg_lock_depth_m = 0.0f;
+        pthread_mutex_unlock(&ctx->lock);
+        return 0.0f;
+    }
+    float z = reflex_decode_depth_ndc_host(
+        raw, near_plane, far_plane, depth_reversed_z);
+    if (!isfinite(z) || !(z > 0.0f)) {
+        ctx->suggested_fg_lock_ndc = 0.0f;
+        ctx->suggested_fg_lock_depth_m = 0.0f;
+        pthread_mutex_unlock(&ctx->lock);
+        return 0.0f;
+    }
+    float cut = z;
+    if (cut < 1.5f) cut = 1.5f;
+    if (cut > 8.0f) cut = 8.0f;
+    ctx->suggested_fg_lock_depth_m = cut;
+    ctx->suggested_fg_lock_ndc = reflex_encode_depth_ndc_host(
+        cut, near_plane, far_plane, depth_reversed_z);
+    pthread_mutex_unlock(&ctx->lock);
+    return cut;
+}
+
 void metal_reflex_reset_latency_stats(MetalReflexContext *ctx) {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->lock);
@@ -1575,5 +1859,7 @@ void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out
     out_stats->mouse_calib_locked = mctx->mouse_calib_locked;
     out_stats->current_overscan_zoom =
         mctx->smooth_overscan_zoom >= 1.0 ? (float)mctx->smooth_overscan_zoom : 1.0f;
+    out_stats->suggested_fg_lock_ndc = mctx->suggested_fg_lock_ndc;
+    out_stats->suggested_fg_lock_depth_m = mctx->suggested_fg_lock_depth_m;
     pthread_mutex_unlock(&mctx->lock);
 }
