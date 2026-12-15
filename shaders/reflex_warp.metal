@@ -18,7 +18,14 @@ struct ReflexWarpUniforms {
     uint has_ui;
     float inv_zoom;
     float fg_lock_depth_m;
+    // v1.0: MV+Depth character-only foreground lock.
+    uint has_mv;
+    float mv_scale_x;
+    float mv_scale_y;
+    float fg_static_mv_max_px;
 };
+
+static_assert(sizeof(ReflexWarpUniforms) == 80, "ReflexWarpUniforms size must match host");
 
 // Convert NDC depth in [0,1] to positive view-space Z distance.
 static inline float reflex_decode_depth(float d, constant ReflexWarpUniforms &u) {
@@ -52,6 +59,36 @@ static inline float reflex_read_depth_px(
     return depth_tex.read(uint2(p)).r;
 }
 
+// v1.0 MV+Depth character-only foreground lock predicate.
+// A near pixel (view_z <= fg_lock_depth_m) qualifies as an anchored foreground
+// character only when its screen-space motion magnitude is at or below
+// fg_static_mv_max_px. The near road/ground plane has large camera-parallax
+// motion vectors and therefore stays unlocked, warping continuously with the
+// background across the depth contour (zero tearing).
+static inline bool reflex_is_fg_locked(
+    int2 q,
+    int2 ddims,
+    texture2d<float, access::read> depth_in,
+    texture2d<float, access::sample> mv_in,
+    constant ReflexWarpUniforms &u
+) {
+    q = clamp(q, int2(0, 0), ddims - 1);
+    const float zq = reflex_decode_depth(
+        reflex_read_depth_px(depth_in, q, ddims), u);
+    if (!(zq <= u.fg_lock_depth_m)) return false;
+    if (u.has_mv != 0u) {
+        constexpr sampler nearest_s(
+            coord::normalized, address::clamp_to_edge, filter::nearest);
+        const float2 quv = (float2(q) + 0.5f) /
+                           float2((float)ddims.x, (float)ddims.y);
+        const float2 mv_uv = mv_in.sample(nearest_s, quv).xy *
+                             float2(u.mv_scale_x, u.mv_scale_y);
+        const float2 mv_px = mv_uv * float2((float)u.width, (float)u.height);
+        if (!(length(mv_px) <= u.fg_static_mv_max_px)) return false;
+    }
+    return true;
+}
+
 // Reflex 2: Late-latch camera reprojection warp with optional depth-aware
 // translational reprojection, foreground-protected bilateral edge handling and
 // crisp post-warp UI compositing.
@@ -80,6 +117,7 @@ kernel void reflex_frame_warp(
     texture2d<float, access::write> color_out [[texture(1)]],
     texture2d<float, access::read> depth_in [[texture(2)]],
     texture2d<float, access::read> ui_tex [[texture(3)]],
+    texture2d<float, access::sample> mv_in [[texture(4)]],
     constant ReflexWarpUniforms &u [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -113,9 +151,7 @@ kernel void reflex_frame_warp(
         for (int oy = -1; oy <= 1; ++oy) {
             for (int ox = -1; ox <= 1; ++ox) {
                 const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
-                const float zq = reflex_decode_depth(
-                    reflex_read_depth_px(depth_in, q, ddims), u);
-                if (zq <= u.fg_lock_depth_m) fg_taps++;
+                if (reflex_is_fg_locked(q, ddims, depth_in, mv_in, u)) fg_taps++;
             }
         }
         fg_alpha = (float)fg_taps / 9.0f;
@@ -146,9 +182,7 @@ kernel void reflex_frame_warp(
             for (int oy = -1; oy <= 1; ++oy) {
                 for (int ox = -1; ox <= 1; ++ox) {
                     const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
-                    const float zq = reflex_decode_depth(
-                        reflex_read_depth_px(depth_in, q, ddims), u);
-                    if (zq <= u.fg_lock_depth_m) {
+                    if (reflex_is_fg_locked(q, ddims, depth_in, mv_in, u)) {
                         const float2 quv = (float2(q) + 0.5f) /
                                            float2((float)ddims.x, (float)ddims.y);
                         fg_sum += color_in.sample(lin, quv).rgb;
@@ -252,23 +286,28 @@ kernel void reflex_frame_warp(
             }
         }
 
-        if (fg_lock_on && !oob && z_ref <= u.fg_lock_depth_m) {
+        if (fg_lock_on && !oob &&
+            reflex_is_fg_locked(cpx, ddims, depth_in, mv_in, u)) {
             // Background pixel warped into the locked foreground character's footprint:
             // never copy character pixels into the background; step outward along the
             // warp displacement to recover the adjacent unoccluded background surface.
+            // v1.0: candidates are rejected only when they are truly locked foreground
+            // (depth + static MV), so moving near-road pixels are never skipped.
             float2 dir = old_uv - uv;
             float dlen = length(dir);
             float2 step_uv = (dlen > 1e-5f) ? (dir / dlen) * inv_size * 4.0f : float2(inv_size.x * 4.0f, 0.0f);
             bool recovered = false;
             for (int step_i = 1; step_i <= 12; ++step_i) {
                 float2 cand1 = clamp(old_uv + step_uv * float(step_i), float2(0.0f), float2(1.0f));
-                if (reflex_decode_depth(reflex_read_depth(depth_in, cand1), u) > u.fg_lock_depth_m) {
+                int2 q1 = int2(floor(cand1 * float2((float)ddims.x, (float)ddims.y)));
+                if (!reflex_is_fg_locked(q1, ddims, depth_in, mv_in, u)) {
                     c = color_in.sample(lin, cand1);
                     recovered = true;
                     break;
                 }
                 float2 cand2 = clamp(uv - step_uv * float(step_i), float2(0.0f), float2(1.0f));
-                if (reflex_decode_depth(reflex_read_depth(depth_in, cand2), u) > u.fg_lock_depth_m) {
+                int2 q2 = int2(floor(cand2 * float2((float)ddims.x, (float)ddims.y)));
+                if (!reflex_is_fg_locked(q2, ddims, depth_in, mv_in, u)) {
                     c = color_in.sample(lin, cand2);
                     recovered = true;
                     break;

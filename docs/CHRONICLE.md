@@ -1,8 +1,8 @@
-# Engineering Chronicle — `metal-reflex` v0.1 → v0.9
+# Engineering Chronicle — `metal-reflex` v0.1 → v1.0
 
 All measurements below are real runs on **Apple M4 Max**, macOS, headless (`make test` / `make bench`; no GUI windows). GPU timings are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians unless noted. Benchmarks and latency traces vary slightly with GPU clock state and OS scheduling; representative captured outputs are recorded verbatim. The test executable itself completes in ~1.4 s (headless, brief GPU work).
 
-Repository dates are commit timestamps (`+0100`); all four milestones landed on 2026-12-15.
+Repository dates follow commit timestamps (`+0100`); v1.0.0 landed on 2026-12-16.
 
 ---
 
@@ -477,3 +477,91 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 - The `half3` OOB blur and UI compositing intermediates keep the mirrored-blur hgrad guard healthy (`0.244` vs `0.165` source) and preserve bit-exact opaque HUD output (`0` mismatches across all cadences) while keeping warp cost comfortably below 0.20 ms at 1080p.
 - The coupled `x10` bench run reproduced the v0.8 accuracy envelope exactly (`0.00000°` steady residual, `0.01275°` stop overshoot, `3.333 ms` reversal response, `1.0261×` max overscan) at **0.094 ms** median GPU per residual warp and **3.342 ms** average subframe cadence.
 - All 16 GPU tests pass with 0 warnings/errors under `-Wall -Wextra -Werror`; the dylib remains universal (`x86_64 arm64`).
+
+---
+
+## v1.0.0 — MV+Depth Character-Only Foreground Lock, Temporal Auto-FG Smoothing & Idle Overscan Release (2026-12-16)
+
+**Scope**
+
+- **Version macros (`include/metal_reflex.h`):** added `METAL_REFLEX_VERSION_MAJOR 1`, `METAL_REFLEX_VERSION_MINOR 0`, `METAL_REFLEX_VERSION_PATCH 0`, `METAL_REFLEX_VERSION_STRING "1.0.0"`. All v0.1–v0.9 layouts/functions remain compatible; new fields are appended at the end of `MetalReflexWarpParams` (zero-init = legacy behaviour).
+- **MV+Depth character-only foreground lock (`include/metal_reflex.h`, `src/metal_reflex.m`, `shaders/reflex_warp.metal`):**
+  - Appended `mv_scale_x`, `mv_scale_y`, `fg_static_mv_max_px` (`<= 0` auto-derives `clamp(0.30 * expected_bg_mv_px, 2.5f, 12.0f)` from requested/observed camera rotation).
+  - Added `metal_reflex_encode_frame_warp_mv(ctx, cb, color_in, depth_in, mv_in, ui_in, color_out, params)`; `metal_reflex_encode_frame_warp_ex()` forwards directly with `mv_in = NULL` (zero code duplication, legacy depth-only path preserved).
+  - Extended `ReflexWarpUniforms` to **80 bytes** with `_Static_assert` in Objective-C and `static_assert` in MSL 3.2 (`has_mv`, `mv_scale_x`, `mv_scale_y`, `fg_static_mv_max_px`); binds optional motion vectors at texture index 4 with a 1×1 `RG32Float` dummy fallback.
+  - Added `reflex_is_fg_locked(q, ddims, depth_in, mv_in, u)`: requires `zq <= fg_lock_depth_m` and, when `has_mv != 0`, nearest-sampled `length(mv_uv * vec2(width, height)) <= fg_static_mv_max_px`. Used for 3×3 coverage feathering, boundary colour gather, and background disocclusion rejection/recovery so near moving road/ground pixels stay unlocked and are never falsely rejected as character leaks.
+- **Temporal EMA smoothing of `auto_fg` (`src/metal_reflex.m`):** asymmetric smoothing of `suggested_fg_lock_ndc` — immediate snap from `0` to first cluster, `alpha = 0.18` EMA while a cluster is tracked (removes frame-to-frame cutoff jitter), immediate reset to `0` on an empty scene (preserves Test 15 Scene A/B). `metal_reflex_get_suggested_fg_lock_depth()` consumes the same smoothed suggestion.
+- **Idle overscan release to `1.0000×` (`src/metal_reflex.m`):** in `metal_reflex_compute_lead_warp()`, after filtered yaw/pitch stay below `0.00015 rad` for `>= 0.25 s`, `current_overscan_zoom` slews monotonically down at `0.25 / s` to exact `1.0000×` (`1.0464× -> 1.0000×` in about `0.18 s` once rest is detected); active attack remains `0.04 / s` and Test 12 remains green.
+- **Test 17 (`tests/test_reflex_gpu.m`):** `1920×1080` continuous sloped road plane (`z = 1.8 m` bottom to `30 m` horizon) with textured asphalt, continuous white painted lane lines crossing `z = 4.0 m`, exact rotational motion vectors for `delta_yaw = 1.5°`, and a screen-anchored central character at `z = 2.4 m` with `mv = (0, 0)`. Runs both the depth-only baseline (`mv_in = NULL`) and MV+Depth char-only lock at `fg_lock_depth_m = 4.0 m`; asserts zero character interior mismatches, road transition band (`z ∈ [2, 6] m`) PSNR `>= 48 dB`, zero character-to-background leaks, GPU pass `<= 0.35 ms`, plus idle overscan release `<= 1.0005×` after `1.0 s` zero input.
+- **Documentation:** added `docs/ADR/ADR-007-v1-mv-depth-character-lock-and-idle-zoom-release.md`; refreshed `README.md`, `docs/ARCHITECTURE.md`, `docs/INTEGRATION.md`, and this chronicle to v1.0.0.
+- **Bench banner:** `tools/reflex_bench.m` now reports `v1.0`.
+
+**`make clean && make test` — Apple M4 Max (strict, real final-run capture)**
+
+| Check | Real result |
+|---|---|
+| Build | `-Wall -Wextra -Werror`, **0 warnings / 0 errors** |
+| Universal dylib | `lipo -info build/libmetal_reflex.dylib` → **x86_64 arm64** |
+| Rotational warp @ 1080p | GPU **0.059 ms** avg (max 0.060 ms); **22.97 → 57.21 dB** (+34.24 dB) |
+| Depth+UI 3D warp @ 1080p | GPU **0.189 ms**; world **56.72 dB** (unwarped 11.44 dB, +45.28 dB); UI opaque **110,304**, mismatches **0**; world pixels changed **1,963,296** |
+| Reflex 1 pacing | naive_3q **3.53 ms** → reflex_1q **1.10 ms**; saved **2.43 ms** (**68.7 %** reduction) |
+| Reflex 1 stats | `ema_cpu=0.014`, `p90_cpu=0.017`; `ema_gpu=0.901`, `p90_gpu=0.982`; `in→submit=0.014`, `submit→gpu_done=1.054`, `in→gpu_done=1.068 ms`; `paced=12`, `warped=602` |
+| `target_fps=120` cap sanity | avg **9.306 ms** (target 8.333 ms; min 8.333, max 11.206; span 102.36 ms); `p90_cpu=0.200 ms` |
+| Mode OFF | p50 **6.589 ms**, p95 **7.030 ms**, p99 **7.071 ms**, min **2.858 ms** (`ema_gpu=2.205`, `p90_gpu=2.233`, `ema_cpu=0.384`) |
+| Mode ON | p50 **3.906 ms**, p95 **4.078 ms**, p99 **4.177 ms**, min **2.876 ms** (`ema_gpu=2.222`, `p90_gpu=2.273`, `ema_cpu=0.448`) |
+| Mode ON_PLUS_BOOST | p50 **2.954 ms**, p95 **3.125 ms**, p99 **3.185 ms**, min **2.774 ms** (`ema_gpu=2.287`, `p90_gpu=2.302`, `ema_cpu=0.504`) |
+| Mode ULTRA_LOW_LATENCY | p50 **2.808 ms**, p95 **2.899 ms**, p99 **3.246 ms**, min **2.749 ms** (`ema_gpu=2.228`, `p90_gpu=2.251`, `ema_cpu=0.430`) |
+| Mode summary | OFF→ON saved p50 **2.683 ms**, p95 **2.952 ms**, p99 **2.894 ms**; ON→BOOST p50 delta **0.952 ms**; ON→ULTRA p50 delta **1.097 ms** |
+| MFG residual warp @ t=0.50 | unwarped **23.32 dB** → warped **56.47 dB** (+33.15 dB) |
+| Foreground-protected warp @ 1080p | GPU **0.092 ms**; background **1,899,322**, colour leaks **27**; foreground interior PSNR **99.00 dB** (full 24.40 dB); disoccluded samples **58,878**, silhouette PSNR **33.42 dB** |
+| Test 8 — MFG + Reflex 2 x4 cadence (30 → 120 FPS) | real-frame interval avg **33.94 ms** (target 33.33; min 33.33, max 34.96); 21 warps; UI opaque **110,304**, mismatches **0**; GPU/warp **t=0.25: 0.101 ms**, **t=0.50: 0.101 ms**, **t=0.75: 0.104 ms** (max 0.105 ms); PSNR **t=0.25: 55.48 dB**, **t=0.50: 54.93 dB**, **t=0.75: 55.40 dB** |
+| Test 9 — MV camera estimator @ 1080p | GPU median **0.0223 ms** (32×18 grid), yaw **2.500°** (true 2.500°, err **0.00 %**), pitch **-1.500°** (true -1.500°, err **0.00 %**); async `ok`, err **0.00 % / 0.00 %** |
+| Test 10 — online gain calibration + continuous warp | learned yaw **-2.4010** (true -2.40, err **0.04 %**), pitch **1.6002** (true 1.60, err **0.01 %**), confidence **0.946**; angles `[1.3508, 2.5745, 3.5938, 4.3923]°`, **0 backward steps**, **max jitter 0.00000°** |
+| Test 11 — overscan + mirrored-blur guard | `req_zoom = 1.0908×`; `src_hgrad = 0.165` → `overscan = 0.166`, `mirrored = 0.244` |
+| Test 12 — lead-buffer control law | `calib_err = 0.00%`, `locked = 1`; `max_backward_jump = 0.0390°`; onset **16.7 ms**; `max_overscan = 1.0200×`; `rest_warp = 0.0000°` |
+| Test 13 — 3rd-person fg lock + 2px feather @ 1080p | GPU **0.243 ms**; `fg_interior_mismatches = 0`; `fg_boundary_pixels = 1356`, `feathered = 1356`; `bg_char_leaks = 0`; `bg_PSNR = 46.99 dB` |
+| Test 14 — coupled x10 extrapolation (30→300 FPS, 3.333 ms/subframe) | `steady_residual = 0.00000°`; `stop_overshoot = 0.01275°`; `reversal_latency = 3.333 ms`; `max_rev_err = 0.02957°`; `ctx_ring_err = 0.00000°`; `ctx_mouse_err = 0.00000°`; GPU residual+fg_lock **0.223 ms**; `interior_mismatches = 0/106320`; `bg_leaks = 0`; `bg_changed = 1,618,417` |
+| Test 15 — auto FG-lock depth detection | Scene A: cutoff **2.4985 m** (`suggested_ndc = 0.039062`, `depth_m = 2.4985`); Scene B: cutoff **0.0000 m** (`suggested_ndc = 0.000000`, `depth_m = 0.0000`) |
+| Test 16 — v0.9 auto foreground-lock zero-shake warp @ 1080p | `auto_cutoff = 2.4985 m`; GPU **0.207 ms**; `fg_interior_mismatches = 0/182,299`; `bg_char_leaks = 0`; `bg_PSNR = 57.57 dB` |
+| **Test 17 — v1.0 MV+Depth character-only lock (sloped road) @ 1080p** | GPU median **0.232 ms** (max **0.233 ms**); depth-only road PSNR **20.93 dB** → MV+Depth **58.26 dB**; `band_px = 470,918`; `char_interior_mismatches = 0/134,848`; `char_to_bg_leaks = 0` |
+| **Test 17b — v1.0 idle overscan release** | peak **1.0464×** → after `1.0 s` zero input **1.0000×** (stats **1.0000×**, monotonic) |
+
+**`make bench` v1.0 (strict, real captured run)** — `depth+3D warp pass = 0.0819 ms @ 1080p`
+
+**Controlled 30 FPS workload** (budget 33.33 ms; measured 33.43 ms GPU/frame; 379 warp passes; 24 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 100.753 | 101.079 | 101.151 | 34.268 | 33.63 | 33.624 | 0.640 |
+| ON | 34.881 | 35.038 | 36.234 | 34.455 | 38.58 | 33.856 | 0.655 |
+| ON_PLUS_BOOST | 35.319 | 35.910 | 35.931 | 34.628 | 39.07 | 33.826 | 1.226 |
+| ULTRA_LOW_LAT | 35.391 | 35.853 | 35.943 | 34.989 | 39.14 | 33.937 | 1.098 |
+
+**Controlled 60 FPS workload** (budget 16.67 ms; measured 16.64 ms GPU/frame; 189 warp passes; 36 frames; CPU sim 0.50 ms; safety margin 1.50 ms)
+
+| Mode | p50 (ms) | p95 (ms) | p99 (ms) | min (ms) | avg frame (ms) | ema GPU (ms) | ema CPU (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OFF (3q) | 50.478 | 50.685 | 50.698 | 18.071 | 16.89 | 16.823 | 0.885 |
+| ON | 18.379 | 19.952 | 20.048 | 17.780 | 19.37 | 16.923 | 0.813 |
+| ON_PLUS_BOOST | 18.090 | 19.134 | 19.890 | 17.864 | 20.28 | 16.856 | 0.860 |
+| ULTRA_LOW_LAT | 18.129 | 18.538 | 19.407 | 17.776 | 20.81 | 16.907 | 0.878 |
+
+**30 FPS → 300 FPS (`x10`) Zero-Holdback Extrapolation + Reflex 1+2**
+
+| Metric | Result |
+|---|---|
+| real frames / extrapolated subframes | 3 real frames, 27 subframes @ 3.333 ms/subframe |
+| subframe interval avg (min / max) | **3.341 ms** (3.132 / 3.683 ms) |
+| GPU/warp median (max) | **0.093 ms** (0.106 ms) |
+| steady-turn residual | **0.00000°** |
+| sudden-stop overshoot | **0.01275°** |
+| hard-reversal response | **3.333 ms** (1 subframe) |
+| max overscan | **1.0261×** |
+| input-to-display slot vs 30 FPS holdback | **3.333 ms** vs **33.33 ms** |
+| paced real frames | 3 |
+
+**Observations**
+
+- MV+Depth character-only locking removes the v0.9 ground-plane tear completely: on the sloped-road Test 17 scene the road transition band PSNR jumped from **20.93 dB** (depth-only) to **58.26 dB**, while the anchored character stayed bit-exact (`0 / 134,848` interior mismatches) and leaked zero pixels (`0` leaks) at **0.232 ms** GPU median.
+- The asymmetric temporal EMA stabilizes `auto_fg` (immediate Scene A `2.4985 m` snap, `alpha = 0.18` while tracked, immediate Scene B `0.0 m` reset), and idle overscan release drops the steady envelope from **1.0464×** to **1.0000×** after `1.0 s` at rest without regressing Test 12 (`0.0390°` max backward jump, `16.7 ms` onset, `0.0000°` rest warp).
+- All 17 GPU tests pass with 0 warnings/errors under `-Wall -Wextra -Werror`; the dylib remains universal (`x86_64 arm64`).

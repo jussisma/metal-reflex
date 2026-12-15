@@ -313,6 +313,187 @@ static void render_mv_scene(
     }
 }
 
+// --- v1.0 Test 17 synthetic sloped-road + screen-anchored character helpers ---
+// Road plane in camera space: y = plane_a + plane_b * z (downward +y), which
+// reaches z = 1.8 m at the bottom of the frame and z = 30 m near the horizon.
+static float road_smoothstep(float e0, float e1, float x) {
+    float t = (x - e0) / (e1 - e0);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void road_paint(float x, float z, float rgb[3]) {
+    // Textured dark asphalt.
+    const float n1 = 0.5f + 0.5f * sinf(x * 3.7f + z * 1.9f);
+    const float n2 = 0.5f + 0.5f * sinf(x * 8.1f - z * 4.3f + 1.7f);
+    const float asph = 0.24f + 0.09f * n1 + 0.05f * n2;
+    // Continuous bright white painted lane lines running across z = 4 m.
+    const float lane_x[3] = { -2.6f, 0.0f, 2.6f };
+    float line = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float dx = fabsf(x - lane_x[i]);
+        const float m = 1.0f - road_smoothstep(0.16f, 0.28f, dx);
+        if (m > line) line = m;
+    }
+    float r = asph + line * (0.93f - asph);
+    float g = asph * 1.02f + line * (0.94f - asph * 1.02f);
+    float b = asph * 1.04f + line * (0.92f - asph * 1.04f);
+    rgb[0] = r;
+    rgb[1] = g;
+    rgb[2] = b;
+}
+
+static bool road_plane_hit(
+    float dx, float dy, float dz, float a, float b,
+    float *out_z, float *out_x
+) {
+    const float denom = dy - b * dz;
+    if (!(denom > 1e-4f)) return false;
+    const float s = a / denom;
+    if (!(s > 0.0f)) return false;
+    const float z = s * dz;
+    if (!(z >= 0.5f && z <= 30.0f)) return false;
+    if (out_z) *out_z = z;
+    if (out_x) *out_x = s * dx;
+    return true;
+}
+
+static void road_sky_color(float dy, float dz, float rgb[3]) {
+    const float slope = dy / fmaxf(fabsf(dz), 1e-4f);
+    float t = 0.5f - 0.35f * slope;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    rgb[0] = 0.08f + 0.10f * t;
+    rgb[1] = 0.20f + 0.22f * t;
+    rgb[2] = 0.40f + 0.30f * t;
+}
+
+static void road_char_color(uint32_t x, uint32_t y, float rgb[3]) {
+    rgb[0] = (float)(212 + (int)((x + y) & 7)) / 255.0f;
+    rgb[1] = 35.0f / 255.0f;
+    rgb[2] = 30.0f / 255.0f;
+}
+
+// Render the continuous sloped road + central screen-anchored character.
+// When mv != NULL, also emits exact rotational motion vectors for mv_yaw.
+static void render_road_scene(
+    uint8_t *rgba, float *depth_ndc, float *mv,
+    uint32_t w, uint32_t h,
+    float yaw, float pitch, float fov_y,
+    float near_p, float far_p,
+    float plane_a, float plane_b, float char_z,
+    uint32_t cx0, uint32_t cx1, uint32_t cy0, uint32_t cy1,
+    float mv_yaw
+) {
+    const float tan_y = tanf(fov_y * 0.5f);
+    const float tan_x = tan_y * ((float)w / (float)h);
+    const float cy = cosf(yaw), sy = sinf(yaw);
+    const float cp = cosf(pitch), sp = sinf(pitch);
+    const float cym = cosf(mv_yaw), sym = sinf(mv_yaw);
+    for (uint32_t y = 0; y < h; ++y) {
+        const float cur_v = ((float)y + 0.5f) / (float)h;
+        const float ndc_y = cur_v * 2.0f - 1.0f;
+        for (uint32_t x = 0; x < w; ++x) {
+            const float cur_u = ((float)x + 0.5f) / (float)w;
+            const float ndc_x = cur_u * 2.0f - 1.0f;
+            const float rx = ndc_x * tan_x;
+            const float ry = ndc_y * tan_y;
+            const float rz = 1.0f;
+            const float qy = cp * ry - sp * rz;
+            const float qz = sp * ry + cp * rz;
+            const float dx = cy * rx + sy * qz;
+            const float dy = qy;
+            const float dz = -sy * rx + cy * qz;
+            const bool in_char = (x >= cx0 && x < cx1 && y >= cy0 && y < cy1);
+            float rgb[3];
+            float z_d = far_p;
+            if (in_char) {
+                road_char_color(x, y, rgb);
+                z_d = char_z;
+            } else {
+                float z_hit = 0.0f, x_hit = 0.0f;
+                if (road_plane_hit(dx, dy, dz, plane_a, plane_b, &z_hit, &x_hit)) {
+                    road_paint(x_hit, z_hit, rgb);
+                    z_d = z_hit;
+                } else {
+                    road_sky_color(dy, dz, rgb);
+                    z_d = far_p;
+                }
+            }
+            const size_t p = (size_t)y * w + x;
+            rgba[p * 4 + 0] = (uint8_t)lrintf(fminf(1.0f, fmaxf(0.0f, rgb[0])) * 255.0f);
+            rgba[p * 4 + 1] = (uint8_t)lrintf(fminf(1.0f, fmaxf(0.0f, rgb[1])) * 255.0f);
+            rgba[p * 4 + 2] = (uint8_t)lrintf(fminf(1.0f, fmaxf(0.0f, rgb[2])) * 255.0f);
+            rgba[p * 4 + 3] = 255;
+            if (depth_ndc) {
+                depth_ndc[p] = ndc_depth_from_z(fmaxf(z_d, 1e-4f), near_p, far_p, true);
+            }
+            if (mv) {
+                if (in_char) {
+                    mv[p * 2 + 0] = 0.0f;
+                    mv[p * 2 + 1] = 0.0f;
+                } else {
+                    const float odx = cym * rx + sym * rz;
+                    const float ody = ry;
+                    const float odz = -sym * rx + cym * rz;
+                    const float old_u = ((odx / fmaxf(odz, 1e-4f)) / tan_x) * 0.5f + 0.5f;
+                    const float old_v = ((ody / fmaxf(odz, 1e-4f)) / tan_y) * 0.5f + 0.5f;
+                    mv[p * 2 + 0] = (old_u - cur_u) * (float)w;
+                    mv[p * 2 + 1] = (old_v - cur_v) * (float)h;
+                }
+            }
+        }
+    }
+}
+
+// PSNR over the road/ground transition band z in [2 m, 6 m] outside the
+// screen-anchored character (and its 48 px disocclusion/feather margin).
+static double road_band_psnr(
+    const uint8_t *out, const uint8_t *gt,
+    uint32_t w, uint32_t h,
+    float yaw, float fov_y,
+    float plane_a, float plane_b,
+    uint32_t cx0, uint32_t cx1, uint32_t cy0, uint32_t cy1,
+    size_t *out_samples
+) {
+    const float tan_y = tanf(fov_y * 0.5f);
+    const float tan_x = tan_y * ((float)w / (float)h);
+    const float cy = cosf(yaw), sy = sinf(yaw);
+    double mse = 0.0;
+    size_t n = 0;
+    const int margin_px = 48;
+    for (uint32_t y = 48; y < h - 48; ++y) {
+        const float ndc_y = (((float)y + 0.5f) / (float)h) * 2.0f - 1.0f;
+        for (uint32_t x = 48; x < w - 48; ++x) {
+            const int xi = (int)x, yi = (int)y;
+            if (xi >= (int)cx0 - margin_px && xi <= (int)cx1 + margin_px &&
+                yi >= (int)cy0 - margin_px && yi <= (int)cy1 + margin_px) {
+                continue;
+            }
+            const float ndc_x = (((float)x + 0.5f) / (float)w) * 2.0f - 1.0f;
+            const float rx = ndc_x * tan_x;
+            const float ry = ndc_y * tan_y;
+            const float dx = cy * rx + sy;
+            const float dy = ry;
+            const float dz = -sy * rx + cy;
+            float z_band = 0.0f;
+            if (!road_plane_hit(dx, dy, dz, plane_a, plane_b, &z_band, NULL)) continue;
+            if (!(z_band >= 2.0f && z_band <= 6.0f)) continue;
+            const size_t idx = (size_t)y * w + x;
+            for (int c = 0; c < 3; ++c) {
+                const double d = (double)out[idx * 4 + c] - (double)gt[idx * 4 + c];
+                mse += d * d;
+                n++;
+            }
+        }
+    }
+    if (out_samples) *out_samples = n;
+    if (n == 0) return 99.0;
+    mse /= (double)n;
+    return mse < 1e-9 ? 99.0 : 10.0 * log10((255.0 * 255.0) / mse);
+}
+
 static double interior_psnr(const uint8_t *a, const uint8_t *b, uint32_t w, uint32_t h) {
     double mse = 0.0;
     size_t n = 0;
@@ -2505,6 +2686,235 @@ int main(void) {
             tex_md16 = nil;
             free(mv16_cpu);
             free(md16_cpu);
+        }
+
+        // --- Test 17 (v1.0): 3rd-Person Continuous Sloped Road + Anchored Character ---
+        {
+            const float near17 = 0.1f, far17 = 100.0f;
+            const float fov17 = 65.0f * (float)M_PI / 180.0f;
+            const float aspect17 = (float)W / (float)H;
+            const float yaw17 = 1.5f * (float)M_PI / 180.0f;
+            const float pitch17 = 0.0f;
+            const float fg_cut17 = 4.0f;
+            const float plane_b17 = 0.05f;
+            const float tan_y17 = tanf(fov17 * 0.5f);
+            const float plane_a17 = 1.8f * (tan_y17 - plane_b17);
+            const float char_z17 = 2.4f;
+            const uint32_t cx0_17 = (uint32_t)((double)W * 0.42);
+            const uint32_t cx1_17 = (uint32_t)((double)W * 0.58);
+            const uint32_t cy0_17 = (uint32_t)((double)H * 0.37);
+            const uint32_t cy1_17 = (uint32_t)((double)H * 0.79);
+
+            float *mv17_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+            float *md17_cpu = malloc((size_t)W * H * sizeof(float));
+            if (!mv17_cpu || !md17_cpu) {
+                fprintf(stderr, "FAIL: Test 17 allocation\n");
+                return 20;
+            }
+            MTLTextureDescriptor *mv17_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:W height:H mipmapped:NO];
+            mv17_desc.usage = MTLTextureUsageShaderRead;
+            mv17_desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex_mv17 = [device newTextureWithDescriptor:mv17_desc];
+            if (!tex_mv17) {
+                fprintf(stderr, "FAIL: Test 17 MV texture allocation\n");
+                return 20;
+            }
+
+            // Old frame (camera yaw 0) with depth + exact rotational MVs, and the
+            // analytically rotated ground truth frame (camera yaw = 1.5 deg).
+            render_road_scene(old_cpu, md17_cpu, mv17_cpu, W, H,
+                              0.0f, 0.0f, fov17, near17, far17,
+                              plane_a17, plane_b17, char_z17,
+                              cx0_17, cx1_17, cy0_17, cy1_17, yaw17);
+            render_road_scene(gt_cpu, NULL, NULL, W, H,
+                              yaw17, pitch17, fov17, near17, far17,
+                              plane_a17, plane_b17, char_z17,
+                              cx0_17, cx1_17, cy0_17, cy1_17, 0.0f);
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:old_cpu bytesPerRow:W * 4];
+            [tex_depth replaceRegion:region mipmapLevel:0 withBytes:md17_cpu bytesPerRow:W * 4];
+            [tex_mv17 replaceRegion:region mipmapLevel:0 withBytes:mv17_cpu bytesPerRow:W * 8];
+
+            MetalReflexWarpParams wp17;
+            memset(&wp17, 0, sizeof(wp17));
+            wp17.width = W;
+            wp17.height = H;
+            wp17.delta_yaw_rad = yaw17;
+            wp17.delta_pitch_rad = pitch17;
+            wp17.fov_y_rad = fov17;
+            wp17.aspect = aspect17;
+            wp17.depth_reversed_z = true;
+            wp17.near_plane = near17;
+            wp17.far_plane = far17;
+            wp17.foreground_lock_depth_m = fg_cut17;
+            wp17.auto_foreground_lock = false;
+            wp17.mv_scale_x = 1.0f / (float)W;
+            wp17.mv_scale_y = 1.0f / (float)H;
+            wp17.fg_static_mv_max_px = 0.0f; // host auto-derive from rotation
+
+            // 1) Depth-only baseline (mv_in = NULL): cuts the road at z = 4 m.
+            id<MTLCommandBuffer> cb17d = [queue commandBuffer];
+            if (!metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)cb17d,
+                    (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                    (__bridge void *)tex_out, &wp17)) {
+                fprintf(stderr, "FAIL: Test 17 depth-only warp encode\n");
+                return 20;
+            }
+            [cb17d commit];
+            [cb17d waitUntilCompleted];
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            size_t band_samples17 = 0;
+            const double depth_only_band_psnr = road_band_psnr(
+                out_cpu, gt_cpu, W, H, yaw17, fov17,
+                plane_a17, plane_b17, cx0_17, cx1_17, cy0_17, cy1_17,
+                &band_samples17);
+
+            // 2) MV+Depth character-only lock: 2 warmups + 5 timed dispatches.
+            double mv_times[5] = { 0.0 };
+            for (int iter = 0; iter < 7; ++iter) {
+                id<MTLCommandBuffer> cb17 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp_mv(ctx, (__bridge void *)cb17,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth,
+                        (__bridge void *)tex_mv17, NULL,
+                        (__bridge void *)tex_out, &wp17)) {
+                    fprintf(stderr, "FAIL: Test 17 MV+Depth warp encode\n");
+                    return 20;
+                }
+                [cb17 commit];
+                [cb17 waitUntilCompleted];
+                if (iter >= 2) {
+                    mv_times[iter - 2] =
+                        (cb17.GPUEndTime - cb17.GPUStartTime) * 1000.0;
+                }
+            }
+            const double mv17_gpu_median = median_double(mv_times, 5);
+            double mv17_gpu_max = mv_times[0];
+            for (int i = 1; i < 5; ++i) {
+                if (mv_times[i] > mv17_gpu_max) mv17_gpu_max = mv_times[i];
+            }
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            const double mv_band_psnr = road_band_psnr(
+                out_cpu, gt_cpu, W, H, yaw17, fov17,
+                plane_a17, plane_b17, cx0_17, cx1_17, cy0_17, cy1_17, NULL);
+
+            size_t char17_mismatches = 0, char17_interior_pixels = 0;
+            size_t char17_leaks = 0;
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t i = (size_t)y * W + x;
+                    const bool in_char = (x >= cx0_17 && x < cx1_17 &&
+                                          y >= cy0_17 && y < cy1_17);
+                    if (in_char) {
+                        const bool interior = (x >= cx0_17 + 3 && x + 3 < cx1_17 &&
+                                               y >= cy0_17 + 3 && y + 3 < cy1_17);
+                        if (!interior) continue;
+                        char17_interior_pixels++;
+                        for (int c = 0; c < 3; ++c) {
+                            if (abs((int)out_cpu[i * 4 + c] -
+                                    (int)old_cpu[i * 4 + c]) > 1) {
+                                char17_mismatches++;
+                                break;
+                            }
+                        }
+                    } else if (out_cpu[i * 4 + 0] > 195 &&
+                               out_cpu[i * 4 + 1] < 60 &&
+                               out_cpu[i * 4 + 2] < 60) {
+                        char17_leaks++;
+                    }
+                }
+            }
+            printf("  [v1.0 MV+Depth Character-Only Lock: 3rd-Person Sloped Road @ 1080p] gpu_median=%.3f ms (max=%.3f ms) | depth_only_road_PSNR=%.2f dB -> mv_depth_road_PSNR=%.2f dB (band_px=%zu) | char_interior_mismatches=%zu/%zu | char_to_bg_leaks=%zu\n",
+                   mv17_gpu_median, mv17_gpu_max, depth_only_band_psnr,
+                   mv_band_psnr, band_samples17 / 3, char17_mismatches,
+                   char17_interior_pixels, char17_leaks);
+            if (char17_mismatches != 0 || char17_leaks != 0 ||
+                !(mv_band_psnr >= 48.0) || char17_interior_pixels < 50000 ||
+                band_samples17 / 3 < 50000 || !(mv17_gpu_median <= 0.35) ||
+                !(depth_only_band_psnr < mv_band_psnr - 3.0)) {
+                fprintf(stderr, "FAIL: v1.0 MV+Depth character-only lock failed (gpu=%.3f ms depth_psnr=%.2f mv_psnr=%.2f char_mis=%zu/%zu leaks=%zu band_px=%zu)\n",
+                        mv17_gpu_median, depth_only_band_psnr, mv_band_psnr,
+                        char17_mismatches, char17_interior_pixels, char17_leaks,
+                        band_samples17 / 3);
+                return 20;
+            }
+
+            // Idle overscan release check: active calibrated motion raises the
+            // steady overscan envelope, then zero input releases it smoothly to
+            // <= 1.0005x within 1.0 s.
+            MetalReflexConfig ocfg = {
+                .max_frames_in_flight = 1,
+                .safety_margin_ms = 0.75,
+                .ema_alpha = 0.25,
+                .enable_frame_warp = false,
+                .target_fps = 0.0,
+            };
+            MetalReflexContext *octx = metal_reflex_create((__bridge void *)device, &ocfg);
+            if (!octx) {
+                fprintf(stderr, "FAIL: v1.0 idle overscan context create\n");
+                return 20;
+            }
+            for (int i = 0; i < 20; ++i) {
+                metal_reflex_feed_camera_observation(
+                    octx, 1.0f, 0.0f, 0.036f, 0.0f, 0.02);
+            }
+            const double odt = 1.0 / 120.0;
+            double ot = 0.0;
+            float peak_zoom17 = 1.0f;
+            MetalReflexWarpParams owp17;
+            memset(&owp17, 0, sizeof(owp17));
+            for (int s = 0; s < 300; ++s) {
+                ot += odt;
+                metal_reflex_record_live_input(octx, 1.0f, 0.0f, ot);
+                if (!metal_reflex_compute_lead_warp(octx, 1, ot, W, H,
+                                                    fov17, aspect17, &owp17)) {
+                    fprintf(stderr, "FAIL: v1.0 idle overscan active warp\n");
+                    metal_reflex_destroy(octx);
+                    return 20;
+                }
+                if (owp17.overscan_zoom > peak_zoom17) {
+                    peak_zoom17 = owp17.overscan_zoom;
+                }
+            }
+            metal_reflex_record_live_input(octx, 0.0f, 0.0f, ot);
+            float prev_zoom17 = owp17.overscan_zoom;
+            float release_zoom17 = prev_zoom17;
+            bool release_monotonic = true;
+            for (int s = 0; s < 120; ++s) {
+                ot += odt;
+                metal_reflex_record_live_input(octx, 0.0f, 0.0f, ot);
+                if (!metal_reflex_compute_lead_warp(octx, 1, ot, W, H,
+                                                    fov17, aspect17, &owp17)) {
+                    fprintf(stderr, "FAIL: v1.0 idle overscan release warp\n");
+                    metal_reflex_destroy(octx);
+                    return 20;
+                }
+                if (owp17.overscan_zoom > prev_zoom17 + 1e-6f) {
+                    release_monotonic = false;
+                }
+                prev_zoom17 = owp17.overscan_zoom;
+                release_zoom17 = owp17.overscan_zoom;
+            }
+            MetalReflexStats ost17;
+            metal_reflex_get_stats(octx, &ost17);
+            printf("  [v1.0 Idle Overscan Release] peak=%.4fx -> after 1.0 s idle=%.4fx (stats=%.4fx) | monotonic=%d\n",
+                   peak_zoom17, release_zoom17,
+                   (double)ost17.current_overscan_zoom, release_monotonic ? 1 : 0);
+            if (!(peak_zoom17 > 1.03f) || !(release_zoom17 <= 1.0005f) ||
+                !(ost17.current_overscan_zoom <= 1.0005f) ||
+                !release_monotonic) {
+                fprintf(stderr, "FAIL: v1.0 idle overscan release failed (peak=%.4f final=%.4f stats=%.4f mono=%d)\n",
+                        peak_zoom17, release_zoom17,
+                        (double)ost17.current_overscan_zoom,
+                        release_monotonic ? 1 : 0);
+                metal_reflex_destroy(octx);
+                return 20;
+            }
+            metal_reflex_destroy(octx);
+
+            tex_mv17 = nil;
+            free(mv17_cpu);
+            free(md17_cpu);
         }
 
         metal_reflex_destroy(ctx);

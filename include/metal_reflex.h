@@ -8,6 +8,11 @@
 extern "C" {
 #endif
 
+#define METAL_REFLEX_VERSION_MAJOR 1
+#define METAL_REFLEX_VERSION_MINOR 0
+#define METAL_REFLEX_VERSION_PATCH 0
+#define METAL_REFLEX_VERSION_STRING "1.0.0"
+
 typedef struct MetalReflexContext MetalReflexContext;
 
 // Number of samples in the rolling percentile estimator (p90).
@@ -61,6 +66,15 @@ typedef struct MetalReflexWarpParams {
     // automatically pulls the latest GPU-estimated foreground cutoff from the MV
     // estimator and decodes it with this frame's near/far/depth encoding.
     bool auto_foreground_lock;
+
+    // --- v1.0 extensions (zero-initialise for legacy behaviour) ---
+    // MV+Depth character-only foreground lock. When mv_in is bound, a near
+    // pixel (z <= fg_lock_depth_m) is locked only if its screen-space motion
+    // is below fg_static_mv_max_px, so a screen-anchored 3rd-person character
+    // anchors while the moving near road/ground warps continuously.
+    float mv_scale_x;          // Raw mv_in.x -> normalized UV delta (matching observe_mv_async)
+    float mv_scale_y;          // Raw mv_in.y -> normalized UV delta
+    float fg_static_mv_max_px; // Static speed ceiling in px/frame; <= 0 => auto-derived
 } MetalReflexWarpParams;
 
 typedef struct MetalReflexStats {
@@ -162,6 +176,23 @@ bool metal_reflex_encode_frame_warp_ex(
     void *color_in,  // id<MTLTexture>
     void *depth_in,  // optional id<MTLTexture> (R32Float), may be NULL
     void *ui_tex,    // optional id<MTLTexture>, may be NULL
+    void *color_out, // id<MTLTexture>
+    const MetalReflexWarpParams *params
+);
+
+// Reflex 2 v1.0: MV+Depth character-only foreground lock.
+// - mv_in: optional id<MTLTexture> screen-space motion vectors (RG32Float/RG16Float,
+//   formatted as configured in the engine and scaled by params->mv_scale_x/y).
+//   NULL => legacy depth-only behaviour. When non-NULL, near pixels (z <= cutoff)
+//   lock only if their motion magnitude is <= fg_static_mv_max_px, keeping road/
+//   ground planes warping continuously with zero depth-contour tearing.
+bool metal_reflex_encode_frame_warp_mv(
+    MetalReflexContext *ctx,
+    void *mtl_command_buffer,
+    void *color_in,  // id<MTLTexture>
+    void *depth_in,  // optional id<MTLTexture> (R32Float), may be NULL
+    void *mv_in,     // optional id<MTLTexture> motion vectors, may be NULL
+    void *ui_in,     // optional id<MTLTexture>, may be NULL
     void *color_out, // id<MTLTexture>
     const MetalReflexWarpParams *params
 );

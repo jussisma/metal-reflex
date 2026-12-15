@@ -1,11 +1,11 @@
-# Integration Guide — `libmetal_reflex.dylib` (v0.9.0)
+# Integration Guide — `libmetal_reflex.dylib` (v1.0.0)
 
 This guide shows copy-pasteable integration for native Metal renderers and Wine/Metal bridges. The library exposes a pure C ABI in [`include/metal_reflex.h`](../include/metal_reflex.h), ships as a universal binary (`x86_64` + `arm64`), and embeds the MSL 3.2 kernels (frame warp + MV camera estimator) so no external `.metal` file is needed at runtime.
 
 ## 1. Build artifact
 
 ```sh
-make clean && REFLEX_SHARED_GPU=1 make test
+make clean && make test
 make bench
 lipo -info build/libmetal_reflex.dylib
 # Architectures in the fat file: build/libmetal_reflex.dylib are: x86_64 arm64
@@ -24,17 +24,24 @@ Real frame N (e.g. 30 FPS):
   5. metal_reflex_observe_mv_async(ctx, cb, mv_tex, depth_in, ...)   // non-blocking MV observation + FG suggestion
   6. metal_reflex_compute_continuous_warp(...) or compute_lead_warp(...) -> wp
      wp.auto_foreground_lock = true;       // v0.9: automatic character anchor, no manual cutoff
-  7. metal_reflex_encode_frame_warp_ex(ctx, cb, color_in, depth_in, hud_tex, color_out, &wp)
+     wp.mv_scale_x = 1/W; wp.mv_scale_y = 1/H;  // v1.0: MV+Depth character-only lock
+     wp.fg_static_mv_max_px = 0.0f;        // <= 0 => auto-derived from camera rotation
+  7. metal_reflex_encode_frame_warp_mv(ctx, cb, color_in, depth_in, mv_tex,
+                                       hud_tex, color_out, &wp)
+     // Legacy depth-only path: metal_reflex_encode_frame_warp_ex(...) forwards with mv_in = NULL
   8. metal_reflex_mark_sim_end(ctx)
   9. metal_reflex_attach_command_buffer(ctx, cb)
  10. commit + present
 
 Extrapolated subframes k = 1..9 (x10 -> 300 FPS, alpha = k / 10):
-  libmetal-mfg v0.9 generates sub_color / sub_depth from real frame N
+  libmetal-mfg generates sub_color / sub_depth from real frame N
   metal_reflex_compute_extrap_residual_warp(ctx, &xi, &xwp)
       xi.use_context_input = true
       xi.frame_render_time_s = real_render_t, xi.present_time_s = sub_present_t
   xwp.auto_foreground_lock = true;
+  // Optional v1.0: set xwp.mv_scale_x/y + fg_static_mv_max_px and call
+  // metal_reflex_encode_frame_warp_mv(ctx, sub_cb, sub_color, sub_depth, mv_tex,
+  //                                   hud_tex, present_color, &xwp)
   metal_reflex_encode_frame_warp_ex(ctx, sub_cb, sub_color, sub_depth, hud_tex,
                                     present_color, &xwp)
   commit + present
@@ -51,13 +58,15 @@ Late-latch note: for the tightest result, sample input and the late camera pose 
 
 - `color_in` / `color_out`: `id<MTLTexture>` (`RGBA8Unorm` / `BGRA8Unorm`), `width × height`.
 - `depth_in`: optional `id<MTLTexture>` in `MTLPixelFormatR32Float`, layout matching `params->depth_reversed_z`, `near_plane`, `far_plane`. Pass `NULL` for pure rotational warp.
-- `mv_tex`: `RG32Float` (or `RG16Float`), `xy = previous_uv - current_uv`, scaled to UV by `mv_scale_x/y` (1/W, 1/H for pixel-space vectors).
-- `ui_tex`: optional HUD texture sampled 1:1 at output pixel coordinates after the warp. Opaque pixels (`alpha = 1`) are written bit-exactly.
+- `mv_tex` / `mv_in` (v1.0): optional `RG32Float` (or `RG16Float`), `xy = previous_uv - current_uv`, scaled to UV by `mv_scale_x/y` (1/W, 1/H for pixel-space vectors). Pass `NULL` to `metal_reflex_encode_frame_warp_mv()` to get legacy depth-only behaviour.
+- `ui_tex` / `ui_in`: optional HUD texture sampled 1:1 at output pixel coordinates after the warp. Opaque pixels (`alpha = 1`) are written bit-exactly.
 - `MetalReflexWarpParams.delta_yaw_rad` / `delta_pitch_rad`: camera rotation since the rendered frame was sampled, using `p_old = R_y(yaw) * R_x(pitch) * p_new + delta_pos`.
 - `delta_pos[3]`: translation delta in old-camera space (`+x` right, `+y` down, `+z` forward).
 - `foreground_lock_depth_m`: explicit view-space cutoff in meters. Pixels with `view_z <= cutoff` are screen-anchored; 1–2 px boundary pixels are softly feathered.
-- `auto_foreground_lock` (v0.9, default `false` via zero-init): when `true`, `foreground_lock_depth_m <= 0`, and `depth_in != NULL`, the encoder decodes the latest GPU MV-estimator foreground suggestion with this frame's `near_plane`, `far_plane`, and `depth_reversed_z`. One boolean flag gives automatic third-person character anchoring with zero manual depth tuning.
-- `overscan_zoom`, `auto_overscan`, `max_overscan_zoom`: optional uniform zoom (`>= 1.0`) so rotated rays stay inside the source frame.
+- `auto_foreground_lock` (v0.9, default `false` via zero-init): when `true`, `foreground_lock_depth_m <= 0`, and `depth_in != NULL`, the encoder decodes the latest GPU MV-estimator foreground suggestion with this frame's `near_plane`, `far_plane`, and `depth_reversed_z`. One boolean flag gives automatic third-person character anchoring with zero manual depth tuning. The suggestion is temporally smoothed in v1.0 (instant snap from zero, EMA `alpha = 0.18` while tracked, immediate reset on empty scenes).
+- `mv_scale_x`, `mv_scale_y` (v1.0, zero-init disables): raw `mv_in` to normalized UV delta (same convention as `metal_reflex_observe_mv_async()`).
+- `fg_static_mv_max_px` (v1.0): static screen-space speed ceiling in pixels/frame for the near-pixel lock; `<= 0.0f` auto-derives `clamp(0.30 * expected_bg_mv_px, 2.5f, 12.0f)` from requested/observed camera rotation. Near road/ground pixels moving faster than this stay unlocked and warp continuously with the background (zero depth-contour tearing).
+- `overscan_zoom`, `auto_overscan`, `max_overscan_zoom`: optional uniform zoom (`>= 1.0`) so rotated rays stay inside the source frame. `metal_reflex_compute_lead_warp()` releases its overscan envelope smoothly to `1.0000×` after `0.25 s` at rest.
 
 ### Threading and lifecycle
 
@@ -70,7 +79,7 @@ Late-latch note: for the tightest result, sample input and the late camera pose 
 
 ## 3. Complete C integration — Reflex 1 + Reflex 2 + coupled `x10` extrapolation
 
-The host/bridge supplies opaque Metal pointers (`id<MTLDevice>`, `id<MTLCommandBuffer>`, `id<MTLTexture>` bridged as `void *`). The render call below shows the full v0.9 real-frame + extrapolated-subframe loop, including automatic foreground lock and calibrated live-input extrapolation.
+The host/bridge supplies opaque Metal pointers (`id<MTLDevice>`, `id<MTLCommandBuffer>`, `id<MTLTexture>` bridged as `void *`). The render call below shows the full v1.0 real-frame + extrapolated-subframe loop, including MV+Depth character-only foreground lock and calibrated live-input extrapolation.
 
 ```c
 #include "metal_reflex.h"
@@ -144,9 +153,12 @@ bool reflex_render_frame_x10(
     real_wp.far_plane = far_plane;
     real_wp.foreground_lock_depth_m = 0.0f;   /* automatic: no manual tuning */
     real_wp.auto_foreground_lock = true;      /* v0.9 zero-readback FG lock  */
-    if (!metal_reflex_encode_frame_warp_ex(
+    real_wp.mv_scale_x = 1.0f / (float)width; /* v1.0 MV+Depth character-only */
+    real_wp.mv_scale_y = 1.0f / (float)height;/* lock (road stays unlocked)  */
+    real_wp.fg_static_mv_max_px = 0.0f;       /* <= 0 => host auto-derive    */
+    if (!metal_reflex_encode_frame_warp_mv(
             ctx, fm->command_buf,
-            fm->real_color_in, fm->real_depth_in, fm->hud_tex,
+            fm->real_color_in, fm->real_depth_in, fm->mv_tex, fm->hud_tex,
             fm->real_color_out, &real_wp)) {
         return false;
     }
@@ -193,6 +205,8 @@ bool reflex_render_frame_x10(
             return false;
         }
         sub_wp.auto_foreground_lock = true;
+        /* Optional v1.0 MV+Depth lock on subframes too: set mv_scale_x/y,
+         * fg_static_mv_max_px and call metal_reflex_encode_frame_warp_mv(). */
 
         if (!metal_reflex_encode_frame_warp_ex(
                 ctx, fm->sub_command_buf[k - 1],
@@ -241,6 +255,8 @@ typedef struct ReflexApi {
     void (*attach_command_buffer)(MetalReflexContext *, void *);
     bool (*encode_frame_warp_ex)(MetalReflexContext *, void *, void *, void *,
                                  void *, void *, const MetalReflexWarpParams *);
+    bool (*encode_frame_warp_mv)(MetalReflexContext *, void *, void *, void *,
+                                 void *, void *, void *, const MetalReflexWarpParams *);
     void (*set_mode)(MetalReflexContext *, MetalReflexMode);
     bool (*observe_mv_async)(MetalReflexContext *, void *, void *, void *,
                              uint32_t, uint32_t, float, float, float, float,
@@ -281,6 +297,7 @@ static bool reflex_load(ReflexApi *api, const char *dylib_path) {
     LOAD(mark_sim_end, "metal_reflex_mark_sim_end");
     LOAD(attach_command_buffer, "metal_reflex_attach_command_buffer");
     LOAD(encode_frame_warp_ex, "metal_reflex_encode_frame_warp_ex");
+    LOAD(encode_frame_warp_mv, "metal_reflex_encode_frame_warp_mv");
     LOAD(set_mode, "metal_reflex_set_mode");
     LOAD(observe_mv_async, "metal_reflex_observe_mv_async");
     LOAD(poll_observed_camera, "metal_reflex_poll_observed_camera");
@@ -346,6 +363,13 @@ int main(void) {
         dd.storageMode = MTLStorageModeShared;
         id<MTLTexture> depth_in = [device newTextureWithDescriptor:dd];
 
+        MTLTextureDescriptor *md =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                               width:W height:H mipmapped:NO];
+        md.usage = MTLTextureUsageShaderRead;
+        md.storageMode = MTLStorageModeShared;
+        id<MTLTexture> mv_tex = [device newTextureWithDescriptor:md];
+
         for (int frame = 0; frame < 600; ++frame) {
             metal_reflex_sleep(reflex);
             metal_reflex_mark_sim_start(reflex);
@@ -365,11 +389,15 @@ int main(void) {
             wp.near_plane = 0.1f;
             wp.far_plane = 100.0f;
             wp.auto_foreground_lock = true;   /* v0.9 automatic character lock */
+            wp.mv_scale_x = 1.0f / (float)W;  /* v1.0 MV+Depth character-only */
+            wp.mv_scale_y = 1.0f / (float)H;
+            wp.fg_static_mv_max_px = 0.0f;    /* auto-derived from rotation */
 
-            if (!metal_reflex_encode_frame_warp_ex(
+            if (!metal_reflex_encode_frame_warp_mv(
                     reflex, (__bridge void *)cb,
                     (__bridge void *)color_in,
                     (__bridge void *)depth_in,
+                    (__bridge void *)mv_tex,
                     NULL,
                     (__bridge void *)color_out, &wp)) {
                 return 3;
@@ -453,6 +481,9 @@ pub struct MetalReflexWarpParams {
     pub max_overscan_zoom: f32,
     pub foreground_lock_depth_m: f32,
     pub auto_foreground_lock: u8,
+    pub mv_scale_x: f32,
+    pub mv_scale_y: f32,
+    pub fg_static_mv_max_px: f32,
 }
 
 #[repr(C)]
@@ -534,6 +565,10 @@ type EncodeExFn = unsafe extern "C" fn(
     *mut MetalReflexContext, *mut c_void, *mut c_void, *mut c_void,
     *mut c_void, *mut c_void, *const MetalReflexWarpParams,
 ) -> bool;
+type EncodeMvFn = unsafe extern "C" fn(
+    *mut MetalReflexContext, *mut c_void, *mut c_void, *mut c_void,
+    *mut c_void, *mut c_void, *mut c_void, *const MetalReflexWarpParams,
+) -> bool;
 type SetModeFn = unsafe extern "C" fn(*mut MetalReflexContext, MetalReflexMode);
 type ExtrapResidualFn = unsafe extern "C" fn(
     *mut MetalReflexContext, *const MetalReflexExtrapWarpInput,
@@ -550,6 +585,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mark_end: Symbol<VoidFn> = unsafe { lib.get(b"metal_reflex_mark_sim_end\0")? };
     let attach: Symbol<AttachFn> = unsafe { lib.get(b"metal_reflex_attach_command_buffer\0")? };
     let encode_ex: Symbol<EncodeExFn> = unsafe { lib.get(b"metal_reflex_encode_frame_warp_ex\0")? };
+    let encode_mv: Symbol<EncodeMvFn> = unsafe { lib.get(b"metal_reflex_encode_frame_warp_mv\0")? };
     let set_mode: Symbol<SetModeFn> = unsafe { lib.get(b"metal_reflex_set_mode\0")? };
     let extrap_residual: Symbol<ExtrapResidualFn> =
         unsafe { lib.get(b"metal_reflex_compute_extrap_residual_warp\0")? };
@@ -584,6 +620,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let command_buf: *mut c_void = std::ptr::null_mut(); // replace
         let color_in: *mut c_void = std::ptr::null_mut();    // replace
         let depth_in: *mut c_void = std::ptr::null_mut();    // replace
+        let mv_tex: *mut c_void = std::ptr::null_mut();      // replace (or null for depth-only)
         let color_out: *mut c_void = std::ptr::null_mut();   // replace
         if command_buf.is_null() || color_in.is_null() || color_out.is_null() {
             break;
@@ -599,12 +636,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             overscan_zoom: 1.0, auto_overscan: 0, max_overscan_zoom: 0.0,
             foreground_lock_depth_m: 0.0,
             auto_foreground_lock: 1,
+            mv_scale_x: 1.0 / w as f32,
+            mv_scale_y: 1.0 / h as f32,
+            fg_static_mv_max_px: 0.0,
         };
         let ok = unsafe {
-            encode_ex(ctx, command_buf, color_in, depth_in,
+            encode_mv(ctx, command_buf, color_in, depth_in, mv_tex,
                       std::ptr::null_mut(), color_out, &wp)
         };
-        assert!(ok, "encode_frame_warp_ex failed");
+        assert!(ok, "encode_frame_warp_mv failed");
+        let _ = &encode_ex; // legacy depth-only encoder remains available
 
         // Coupled x10 extrapolated subframe: alpha = 0.1 * k.
         let xi = MetalReflexExtrapWarpInput {
@@ -643,7 +684,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
-## 6. Pairing with `libmetal_mfg.dylib` v0.9
+## 6. Pairing with `libmetal_mfg.dylib` (metal-reflex v1.0)
 
 ### 6.1 Classic interpolation (`x4` residual warp)
 
@@ -680,7 +721,9 @@ bool warp_mfg_frame(MetalReflexContext *ctx,
     if (!metal_reflex_compute_mfg_residual_warp(&in, &params)) {
         return false;
     }
-    params.auto_foreground_lock = true;  /* automatic v0.9 character lock */
+    params.auto_foreground_lock = true;  /* automatic character lock */
+    /* v1.0 MV+Depth lock: set params.mv_scale_x/y + fg_static_mv_max_px and call
+     * metal_reflex_encode_frame_warp_mv(..., mv_tex, ...) for road-tear-free lock. */
     return metal_reflex_encode_frame_warp_ex(
         ctx, mfg_cb, mfg_color, mfg_depth, hud_tex, present_color, &params);
 }
@@ -688,7 +731,7 @@ bool warp_mfg_frame(MetalReflexContext *ctx,
 
 ### 6.2 Coupled `x10` zero-holdback extrapolation (30 → 300 FPS)
 
-With `libmetal-mfg` v0.9 zero-holdback extrapolation, the real frame `N` is shown at `t = 0` and each of the nine generated subframes predicts `alpha * extrap_obs` beyond it (`alpha = k / 10`). Instead of warping `(1 - t)`, compute the exact residual:
+With `libmetal-mfg` zero-holdback extrapolation, the real frame `N` is shown at `t = 0` and each of the nine generated subframes predicts `alpha * extrap_obs` beyond it (`alpha = k / 10`). Instead of warping `(1 - t)`, compute the exact residual:
 
 ```text
 residual = live_delta_since_real_N - alpha * extrap_obs
@@ -704,10 +747,12 @@ Rules:
 - **Overscan:** the helper computes exact required overscan zoom for the corrected rotation (`max_overscan_zoom <= 1.25`), so residual corrections never reveal edge strips.
 - **Pacing:** keep `metal_reflex_sleep` + `metal_reflex_attach_command_buffer` on the real-frame schedule (e.g. `target_fps = 30.0`). Present the nine extrapolated subframes at the 3.333 ms cadence generated by `libmetal-mfg`; encode each residual warp on its own command buffer before present.
 
-### 6.3 Verified v0.9 results (Apple M4 Max, 1080p)
+### 6.3 Verified v1.0 results (Apple M4 Max, 1080p)
 
-- **Test 16 — automatic foreground lock:** `metal_reflex_measure_camera_from_mv` on a `2.0 m` central character over a `20.0 m` rotating background produced cutoff **2.4985 m**; encoding with `foreground_lock_depth_m = 0.0f` and `auto_foreground_lock = true` gave **0 / 182,299** interior mismatches, **0** background character leaks, background PSNR **57.57 dB**, GPU **0.238 ms**.
-- **Test 14 — coupled `x10` extrapolation:** steady residual **0.00000°**, sudden-stop overshoot **0.01275°**, hard-reversal response **3.333 ms**, GPU residual + foreground lock **0.134 ms**, **0** interior mismatches, **0** leaks.
-- **`make bench` x10 cadence:** subframe interval avg **3.342 ms** (min 2.963 / max 3.709 ms), GPU/warp median **0.094 ms** (max 0.097 ms), steady residual **0.00000°**, stop overshoot **0.01275°**, reversal response **3.333 ms**, max overscan **1.0261×**.
+- **Test 17 — MV+Depth character-only lock on a continuous sloped road (`fg_lock_depth_m = 4.0 m`, `delta_yaw = 1.5°`):** depth-only road PSNR **20.93 dB** → MV+Depth **58.26 dB** across **470,918** transition-band pixels (`z ∈ [2, 6] m`); character interior mismatches **0 / 134,848**; character-to-background leaks **0**; GPU median **0.232 ms** (max **0.233 ms**), well under the `0.35 ms` budget.
+- **Test 17 idle overscan release:** peak **1.0464×** → after `1.0 s` zero input **1.0000×** (stats **1.0000×**, monotonic).
+- **Test 16 — automatic foreground lock:** `metal_reflex_measure_camera_from_mv` on a `2.0 m` central character over a `20.0 m` rotating background produced cutoff **2.4985 m**; encoding with `foreground_lock_depth_m = 0.0f` and `auto_foreground_lock = true` gave **0 / 182,299** interior mismatches, **0** background character leaks, background PSNR **57.57 dB**, GPU **0.207 ms**.
+- **Test 14 — coupled `x10` extrapolation:** steady residual **0.00000°**, sudden-stop overshoot **0.01275°**, hard-reversal response **3.333 ms**, GPU residual + foreground lock **0.223 ms**, **0** interior mismatches, **0** leaks.
+- **`make bench` x10 cadence:** subframe interval avg **3.341 ms** (min 3.132 / max 3.683 ms), GPU/warp median **0.093 ms** (max 0.106 ms), steady residual **0.00000°**, stop overshoot **0.01275°**, reversal response **3.333 ms**, max overscan **1.0261×**.
 
 Exact captured outputs are recorded in [`docs/CHRONICLE.md`](CHRONICLE.md).

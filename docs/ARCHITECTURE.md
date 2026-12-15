@@ -1,15 +1,15 @@
-# metal-reflex Architecture (v0.9.0)
+# metal-reflex Architecture (v1.0.0)
 
 `metal-reflex` is an engine-agnostic, zero-dependency low-latency library for Apple Metal. It is written in C11 / Objective-C / MSL 3.2 and ships as a universal macOS dynamic library (`arm64` + `x86_64`) with the MSL 3.2 warp and camera-estimator kernels embedded directly into the binary.
 
 The library has two decoupled modules that can be used independently or together:
 
 1. **Reflex 1 — low-latency frame pacing** (`metal_reflex_sleep`, `MTLSharedEvent`, adaptive CPU/GPU timing)
-2. **Reflex 2 — late-latch camera reprojection warp** (`metal_reflex_encode_frame_warp`, `metal_reflex_encode_frame_warp_ex`, MSL compute kernels)
+2. **Reflex 2 — late-latch camera reprojection warp** (`metal_reflex_encode_frame_warp`, `metal_reflex_encode_frame_warp_ex`, `metal_reflex_encode_frame_warp_mv`, MSL compute kernels)
 
 Bridge helpers connect the modules to Multi-Frame Generation (`libmetal_mfg.dylib`): `metal_reflex_compute_mfg_residual_warp` for classic interpolation and `metal_reflex_compute_extrap_residual_warp` for coupled `x10` zero-holdback extrapolation.
 
-v0.9.0 extends Reflex 2 with **zero-readback automatic foreground lock** (`auto_foreground_lock`) backed by the GPU motion-vector estimator's central-character depth suggestion. The shader also uses `half3` intermediates for non-boundary OOB blur and UI compositing to keep idle warp cost low.
+v1.0.0 extends Reflex 2 with **MV+Depth character-only foreground lock** (`metal_reflex_encode_frame_warp_mv`), which combines the depth cutoff with screen-space motion vectors so only the screen-anchored character locks while near road/ground planes warp continuously with zero depth-contour tearing. It also adds temporal EMA smoothing for the automatic `auto_fg` suggestion, idle overscan release to `1.0000×`, and exposes `METAL_REFLEX_VERSION_MAJOR/MINOR/PATCH` and `METAL_REFLEX_VERSION_STRING` (`1.0.0`).
 
 ---
 
@@ -27,7 +27,7 @@ void metal_reflex_destroy(MetalReflexContext *ctx);
 - one `MTLSharedEvent` used for GPU queue-depth tracking and timing callbacks,
 - `MTLComputePipelineState` objects for `reflex_frame_warp` and `reflex_estimate_camera_mv` when `enable_frame_warp` is true,
 - an 8-slot shared-memory MV result readback ring (`REFLEX_MV_RING`) for non-blocking async observations,
-- 1×1 dummy depth/UI textures used when optional textures are omitted,
+- 1×1 dummy depth/MV/UI textures used when optional textures are omitted,
 - the camera-gain estimator, lead-buffer state, 512-entry timestamped live-input ring, timestamped relative-pointer ring, and automatic foreground-lock suggestion state,
 - a `pthread_mutex_t` protecting all mutable state.
 
@@ -118,22 +118,23 @@ In `ON_PLUS_BOOST`, rapid frame/input bursts raise `boost_level` by `0.35` (clam
 
 ### 3.1 Command encoding and parameters
 
-`metal_reflex_encode_frame_warp()` is equivalent to `metal_reflex_encode_frame_warp_ex()` with `depth_in = NULL` and `ui_tex = NULL`.
+`metal_reflex_encode_frame_warp()` is equivalent to `metal_reflex_encode_frame_warp_ex()` with `depth_in = NULL` and `ui_tex = NULL`. `metal_reflex_encode_frame_warp_ex()` forwards directly to `metal_reflex_encode_frame_warp_mv()` with `mv_in = NULL` (legacy depth-only behaviour, zero code duplication).
 
-`_ex` binds:
+`_mv` (and the forwarding `_ex`) binds:
 
 | Index | Texture | Format / use |
 |---|---|---|
 | 0 | `color_in` | Source frame, sampled with bilinear filtering |
 | 1 | `color_out` | Destination frame, written 1:1 at output resolution |
 | 2 | `depth_in` or 1×1 dummy | `R32Float` NDC depth of source frame |
-| 3 | `ui_tex` or 1×1 dummy | Screen-space HUD overlay |
+| 3 | `ui_in` or 1×1 dummy | Screen-space HUD overlay |
+| 4 | `mv_in` or 1×1 dummy | `RG32Float`/`RG16Float` motion vectors (nearest sample) |
 
-`ReflexWarpUniforms` is exactly 64 bytes (`_Static_assert` in `src/metal_reflex.m`): `width`, `height`, `delta_yaw_rad`, `delta_pitch_rad`, `tan_half_fov_x/y`, `delta_pos_xyz`, `near_plane`, `far_plane`, `depth_reversed_z`, `has_depth`, `has_ui`, `inv_zoom`, `fg_lock_depth_m`.
+`ReflexWarpUniforms` is exactly 80 bytes (`_Static_assert` in `src/metal_reflex.m`; `static_assert` in `shaders/reflex_warp.metal`): `width`, `height`, `delta_yaw_rad`, `delta_pitch_rad`, `tan_half_fov_x/y`, `delta_pos_xyz`, `near_plane`, `far_plane`, `depth_reversed_z`, `has_depth`, `has_ui`, `inv_zoom`, `fg_lock_depth_m`, and the v1.0 fields `has_mv`, `mv_scale_x`, `mv_scale_y`, `fg_static_mv_max_px`.
 
-The dispatcher uses a 16×16 thread group over the output resolution. `depth_in` is treated as valid only when non-`NULL`, `near_plane`/`far_plane` are finite, `near_plane > 0`, and `far_plane > near_plane`. Otherwise the shader falls back to a pure rotational warp.
+The dispatcher uses a 16×16 thread group over the output resolution. `depth_in` is treated as valid only when non-`NULL`, `near_plane`/`far_plane` are finite, `near_plane > 0`, and `far_plane > near_plane`. Otherwise the shader falls back to a pure rotational warp. `mv_in` is enabled only when non-`NULL` with finite `mv_scale_x/y`; otherwise `has_mv = 0` and the 1×1 dummy MV texture is bound.
 
-`MetalReflexWarpParams` carries the late-latch camera delta, optional translation, depth encoding/planes, overscan controls, `foreground_lock_depth_m`, and the v0.9 `bool auto_foreground_lock` flag appended at the end (zero-initialisation preserves legacy behaviour).
+`MetalReflexWarpParams` carries the late-latch camera delta, optional translation, depth encoding/planes, overscan controls, `foreground_lock_depth_m`, the v0.9 `bool auto_foreground_lock` flag, and the v1.0 MV+Depth fields `mv_scale_x`, `mv_scale_y`, `fg_static_mv_max_px` appended at the end (zero-initialisation preserves legacy behaviour). When `fg_static_mv_max_px <= 0`, the host derives `clamp(0.30 * expected_bg_mv_px, 2.5f, 12.0f)` from the requested/observed camera rotation (`expected_bg_mv_px` combines `|yaw| * W / (2 tan_half_fov_x)` and `|pitch| * H / (2 tan_half_fov_y)`).
 
 ### 3.2 Camera convention and backward mapping
 
@@ -170,16 +171,19 @@ The HUD overlay is read in screen space **after** the world warp at output pixel
 
 Output alpha is always `1.0`.
 
-### 3.6 Foreground lock and soft silhouette feathering (v0.7 / v0.8 / v0.9)
+### 3.6 Foreground lock and soft silhouette feathering (v0.7 / v0.8 / v0.9 / v1.0)
 
-When depth is available and `fg_lock_depth_m > 0`, pixels with decoded `view_z <= fg_lock_depth_m` are foreground-protected:
+When depth is available and `fg_lock_depth_m > 0`, pixels qualifying as foreground are protected:
 
-- The shader computes 3×3 foreground coverage `fg_alpha = fg_taps / 9`.
+- `reflex_is_fg_locked(q, ddims, depth_in, mv_in, u)` first requires decoded `view_z <= fg_lock_depth_m`. When `has_mv != 0`, it also samples `mv_in` nearest at `q` and requires `length(mv_uv * float2(width, height)) <= fg_static_mv_max_px`.
+- The shader computes 3×3 foreground coverage `fg_alpha = fg_taps / 9` over the predicate.
 - Deep interior pixels (`fg_alpha >= 0.99999`) take the bit-exact screen-anchored fast path (no camera shake).
 - 1–2 px boundary pixels blend a coverage-weighted foreground colour over the warped background.
-- Background rays landing in the foreground footprint never copy character pixels; they step along the warp displacement to recover adjacent unoccluded background.
+- Background rays landing in the locked foreground footprint never copy character pixels; they step along the warp displacement to recover adjacent unoccluded background, rejecting only candidates that satisfy the full depth+MV predicate.
 
-**v0.9 automatic lock:** when `auto_foreground_lock == true`, `foreground_lock_depth_m <= 0`, and `depth_in != NULL`, `metal_reflex_encode_frame_warp_ex()` reads the latest GPU-estimated `ctx->suggested_fg_lock_ndc` and decodes it with the current frame's `near_plane`, `far_plane`, and `depth_reversed_z`, clamping the resulting cutoff to `[1.5 m, 8.0 m]`. A caller can therefore get zero-shake third-person anchoring with one boolean flag and zero manual depth tuning.
+**v0.9 automatic lock:** when `auto_foreground_lock == true`, `foreground_lock_depth_m <= 0`, and `depth_in != NULL`, the encoder reads the latest GPU-estimated `ctx->suggested_fg_lock_ndc` and decodes it with the current frame's `near_plane`, `far_plane`, and `depth_reversed_z`, clamping the resulting cutoff to `[1.5 m, 8.0 m]`.
+
+**v1.0 MV+Depth character-only lock:** the near ground/road plane (`z = 1.8–4.5 m`) has large screen-space camera-parallax motion vectors (`|mv| ≈ 15–50 px`) while a screen-anchored third-person character (`z ≈ 2.4 m`) has near-zero motion (`|mv| ≈ 0–2 px`). Requiring both depth and static MV means the anchored character locks 100% while the near road stays unlocked and warps continuously with the background across `z = fg_lock_depth_m` — zero tearing, and moving near-road pixels are never falsely rejected as character leaks during background recovery. With `mv_in = NULL` (`has_mv = 0`), the original depth-only v0.7–v0.9 behaviour is preserved exactly.
 
 ---
 
@@ -209,6 +213,8 @@ API:
 - `metal_reflex_poll_observed_camera()` — non-blocking poll returning the latest completed observation once.
 - `metal_reflex_get_suggested_fg_lock_depth(ctx, near_plane, far_plane, depth_reversed_z)` — decodes the latest suggestion into view-space meters, clamped to `[1.5, 8.0]`; returns `0.0f` when no central foreground cluster exists.
 
+**v1.0 temporal EMA smoothing of `auto_fg`:** `reflex_apply_fg_suggestion_locked()` smooths the suggestion asymmetrically: `0 -> first cluster` snaps immediately (instant Scene A detection), `valid -> valid` uses `alpha = 0.18` (removes frame-to-frame cutoff jitter), and `valid -> empty scene` resets immediately to `0` / `0.0 m` (instant Scene B release). The smoothed suggestion feeds both the zero-readback encoder path and `metal_reflex_get_suggested_fg_lock_depth()`.
+
 ### 5.2 Online camera-gain auto-calibration
 
 `metal_reflex_feed_camera_observation()` learns signed `gain_yaw` / `gain_pitch` (rad/s per unit input) per axis:
@@ -227,6 +233,8 @@ API:
 
 For relative pointer input, `metal_reflex_record_relative_delta()` ingests high-frequency deltas, `metal_reflex_on_real_frame_observed()` runs a delay-aligned sign-locked mouse calibration and arms the per-subframe realized-rotation drain, and `metal_reflex_compute_lead_warp()` updates the complementary lead state (`+gain * dm - observed / M`) with fast-attack / slow-release overscan slewing. The output is bounded to `±1.25°` with smooth return to exact `0.0000°` at rest.
 
+**v1.0 idle overscan release:** when both filtered output yaw and pitch remain below `0.00015 rad` for at least `0.25 s`, the overscan envelope slews monotonically down at `0.25 / s` to exact `1.0000×` (`1.0464× -> 1.0000×` in about `0.18 s` once rest is detected), so stationary gameplay pays zero zoom and zero warp overhead. Active attack remains gentle (`0.04 / s`) to preserve the v0.6 zero-jolt control law.
+
 ---
 
 ## 6. Coupled x10 zero-holdback extrapolation (v0.8)
@@ -242,7 +250,7 @@ residual = live_delta_since_real_N - alpha * extrap_obs
 - Depth encoding, near/far planes and optional `foreground_lock_depth_m` are forwarded.
 - Exact required overscan zoom for the corrected rotation is computed via `metal_reflex_compute_required_overscan()`.
 
-In steady camera motion `residual == 0` (no unnecessary distortion); sudden stops and reversals are corrected in one subframe. Setting `auto_foreground_lock = true` on the resulting `MetalReflexWarpParams` automatically anchors a third-person character during extrapolated frames as well.
+In steady camera motion `residual == 0` (no unnecessary distortion); sudden stops and reversals are corrected in one subframe. Setting `auto_foreground_lock = true` on the resulting `MetalReflexWarpParams` automatically anchors a third-person character during extrapolated frames as well; callers using `metal_reflex_encode_frame_warp_mv()` can also set `mv_scale_x/y` and `fg_static_mv_max_px` on the output params for character-only MV+Depth locking on extrapolated subframes.
 
 ---
 
@@ -251,7 +259,8 @@ In steady camera motion `residual == 0` (no unnecessary distortion); sudden stop
 - **Universal binary:** `build/libmetal_reflex.dylib` contains `x86_64` and `arm64` slices, safe to `dlopen` from native ARM64 applications and Rosetta x86_64 bridges.
 - **Public API is C ABI only:** no Objective-C headers are exposed to callers; Metal objects are passed as opaque `void *`.
 - **Threading:** each context serialises state with a mutex; call `metal_reflex_sleep` from the render thread and encode frame warps in command-buffer submission order.
-- **Cost at 1080p (M4 Max):** rotational warp ~0.06 ms, depth+UI 3D warp ~0.19 ms, foreground-protected warp ~0.09–0.15 ms, v0.9 auto foreground-lock warp **0.238 ms**, MV estimator **0.0230 ms**, coupled `x10` residual warp **0.094 ms**. Exact dated runs are in `docs/CHRONICLE.md`.
+- **Cost at 1080p (M4 Max):** rotational warp ~0.06 ms, depth+UI 3D warp ~0.19 ms, foreground-protected warp ~0.09 ms, v0.9 auto foreground-lock warp **0.207 ms**, v1.0 MV+Depth character-only lock **0.232 ms** median (max 0.233 ms), MV estimator **0.0223 ms**, coupled `x10` residual warp **0.093 ms**. Exact dated runs are in `docs/CHRONICLE.md`.
+- **Test 17 quality @ 1080p:** depth-only road-transition PSNR **20.93 dB** → MV+Depth **58.26 dB** across `470,918` transition-band pixels (`z ∈ [2, 6] m`), character interior mismatches **0 / 134,848**, character-to-background leaks **0**; idle overscan **1.0464× → 1.0000×** after `1.0 s` zero input.
 - **Failure modes:** `metal_reflex_create` returns `NULL` if the device is missing, shader compilation fails, either pipeline fails, the MV readback ring cannot be allocated, or dummy textures cannot be allocated. Parameter helpers return `false` for invalid dimensions/FOV/aspect/depth planes/non-finite inputs. `metal_reflex_observe_mv_async` returns `false` when all 8 ring slots are still pending.
 
 See also:
@@ -262,5 +271,6 @@ See also:
 - [`ADR-004-lead-buffer-zero-jitter-and-overscan-warp.md`](ADR/ADR-004-lead-buffer-zero-jitter-and-overscan-warp.md)
 - [`ADR-005-third-person-foreground-anchored-warp.md`](ADR/ADR-005-third-person-foreground-anchored-warp.md)
 - [`ADR-006-coupled-x10-extrapolation-and-auto-fg-lock.md`](ADR/ADR-006-coupled-x10-extrapolation-and-auto-fg-lock.md)
+- [`ADR-007-v1-mv-depth-character-lock-and-idle-zoom-release.md`](ADR/ADR-007-v1-mv-depth-character-lock-and-idle-zoom-release.md)
 - [`INTEGRATION.md`](INTEGRATION.md)
 - [`CHRONICLE.md`](CHRONICLE.md)

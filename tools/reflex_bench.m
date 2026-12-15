@@ -270,7 +270,7 @@ int main(void) {
             }
             metal_reflex_destroy(cctx);
         }
-        printf("metal-reflex v0.9 latency benchmark | GPU: %s | depth+3D warp pass=%.4f ms @ 1080p\n",
+        printf("metal-reflex v1.0 latency benchmark | GPU: %s | depth+3D warp pass=%.4f ms @ 1080p\n",
                device.name.UTF8String, per_pass_ms);
 
         const char *mode_names[4] = {

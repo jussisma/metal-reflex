@@ -34,9 +34,14 @@ typedef struct ReflexWarpUniforms {
     uint32_t has_ui;
     float inv_zoom;
     float fg_lock_depth_m;
+    // v1.0: MV+Depth character-only foreground lock.
+    uint32_t has_mv;
+    float mv_scale_x;
+    float mv_scale_y;
+    float fg_static_mv_max_px;
 } ReflexWarpUniforms;
 
-_Static_assert(sizeof(ReflexWarpUniforms) == 64, "shader uniform layout must stay 64 bytes");
+_Static_assert(sizeof(ReflexWarpUniforms) == 80, "shader uniform layout must stay 80 bytes");
 
 typedef struct ReflexMvUniforms {
     uint32_t width;
@@ -106,6 +111,7 @@ struct MetalReflexContext {
     bool mv_slot_pending[REFLEX_MV_RING];
     uint32_t mv_ring_head;
     id<MTLTexture> dummy_depth;
+    id<MTLTexture> dummy_mv;
     id<MTLTexture> dummy_ui;
     MetalReflexConfig config;
     MetalReflexMode mode;
@@ -198,6 +204,8 @@ struct MetalReflexContext {
 
     double smooth_overscan_zoom;
     double overscan_hold_until_s;
+    bool warp_idle_tracking;
+    double warp_idle_since_s;
 
     // v0.8: timestamped relative-delta ring for context-driven extrapolation.
     ReflexRelSample rel_ring[REFLEX_INPUT_RING];
@@ -206,6 +214,7 @@ struct MetalReflexContext {
 
     // v0.8: automatic foreground-lock suggestion from the MV estimator.
     float suggested_fg_lock_ndc_raw;
+    float suggested_fg_lock_ndc_smooth;
     float suggested_fg_lock_ndc;
     float suggested_fg_lock_depth_m;
     float fg_decode_near;
@@ -327,6 +336,7 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
         id<MTLComputePipelineState> pso = nil;
         id<MTLComputePipelineState> pso_mv = nil;
         id<MTLTexture> dummy_depth = nil;
+        id<MTLTexture> dummy_mv = nil;
         id<MTLTexture> dummy_ui = nil;
         if (config->enable_frame_warp) {
             NSError *err = nil;
@@ -356,8 +366,9 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
                 return NULL;
             }
             dummy_depth = make_dummy_texture(device, MTLPixelFormatR32Float);
+            dummy_mv = make_dummy_texture(device, MTLPixelFormatRG32Float);
             dummy_ui = make_dummy_texture(device, MTLPixelFormatRGBA8Unorm);
-            if (!dummy_depth || !dummy_ui) {
+            if (!dummy_depth || !dummy_mv || !dummy_ui) {
                 fprintf(stderr, "[metal-reflex] failed to allocate dummy textures\n");
                 return NULL;
             }
@@ -370,6 +381,7 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
         ctx->pso_warp = pso;
         ctx->pso_mv = pso_mv;
         ctx->dummy_depth = dummy_depth;
+        ctx->dummy_mv = dummy_mv;
         ctx->dummy_ui = dummy_ui;
         if (pso_mv) {
             for (uint32_t i = 0; i < REFLEX_MV_RING; ++i) {
@@ -404,6 +416,7 @@ void metal_reflex_destroy(MetalReflexContext *ctx) {
         ctx->pso_mv = nil;
         for (uint32_t i = 0; i < REFLEX_MV_RING; ++i) ctx->mv_result_buffers[i] = nil;
         ctx->dummy_depth = nil;
+        ctx->dummy_mv = nil;
         ctx->dummy_ui = nil;
         ctx->gpu_event = nil;
         ctx->device = nil;
@@ -632,12 +645,13 @@ void metal_reflex_attach_command_buffer(MetalReflexContext *ctx, void *mtl_comma
     }
 }
 
-bool metal_reflex_encode_frame_warp_ex(
+bool metal_reflex_encode_frame_warp_mv(
     MetalReflexContext *ctx,
     void *mtl_command_buffer,
     void *color_in,
     void *depth_in,
-    void *ui_tex,
+    void *mv_in,
+    void *ui_in,
     void *color_out,
     const MetalReflexWarpParams *params
 ) {
@@ -656,9 +670,15 @@ bool metal_reflex_encode_frame_warp_ex(
         id<MTLTexture> depth_tex = use_depth
             ? (__bridge id<MTLTexture>)depth_in
             : ctx->dummy_depth;
-        bool use_ui = (ui_tex != NULL);
+        bool use_mv = (mv_in != NULL) &&
+                      isfinite(params->mv_scale_x) && isfinite(params->mv_scale_y) &&
+                      ctx->dummy_mv != nil;
+        id<MTLTexture> mv_texture = use_mv
+            ? (__bridge id<MTLTexture>)mv_in
+            : ctx->dummy_mv;
+        bool use_ui = (ui_in != NULL);
         id<MTLTexture> ui_texture = use_ui
-            ? (__bridge id<MTLTexture>)ui_tex
+            ? (__bridge id<MTLTexture>)ui_in
             : ctx->dummy_ui;
 
         float tan_y = tanf(params->fov_y_rad * 0.5f);
@@ -719,12 +739,46 @@ bool metal_reflex_encode_frame_warp_ex(
         }
         u.fg_lock_depth_m = fg_lock_depth_m;
 
+        // v1.0 MV+Depth character-only lock: when mv_in is bound, derive the
+        // static-MV ceiling from the camera rotation if the caller passed <= 0.
+        float fg_static_mv_max_px = 0.0f;
+        if (use_mv) {
+            fg_static_mv_max_px = params->fg_static_mv_max_px;
+            if (!(isfinite(fg_static_mv_max_px) && fg_static_mv_max_px > 0.0f)) {
+                float rot_yaw = isfinite(params->delta_yaw_rad)
+                    ? fabsf(params->delta_yaw_rad) : 0.0f;
+                float rot_pitch = isfinite(params->delta_pitch_rad)
+                    ? fabsf(params->delta_pitch_rad) : 0.0f;
+                pthread_mutex_lock(&ctx->lock);
+                const float obs_yaw = isfinite(ctx->observed_yaw_rad)
+                    ? fabsf(ctx->observed_yaw_rad) : 0.0f;
+                const float obs_pitch = isfinite(ctx->observed_pitch_rad)
+                    ? fabsf(ctx->observed_pitch_rad) : 0.0f;
+                pthread_mutex_unlock(&ctx->lock);
+                if (obs_yaw > rot_yaw) rot_yaw = obs_yaw;
+                if (obs_pitch > rot_pitch) rot_pitch = obs_pitch;
+                const float inv_tx = 1.0f / fmaxf(fabsf(tan_x), 1e-6f);
+                const float inv_ty = 1.0f / fmaxf(fabsf(tan_y), 1e-6f);
+                const float dx = rot_yaw * (float)params->width * 0.5f * inv_tx;
+                const float dy = rot_pitch * (float)params->height * 0.5f * inv_ty;
+                const float expected_bg_mv_px = hypotf(dx, dy);
+                fg_static_mv_max_px = 0.30f * expected_bg_mv_px;
+                if (fg_static_mv_max_px < 2.5f) fg_static_mv_max_px = 2.5f;
+                if (fg_static_mv_max_px > 12.0f) fg_static_mv_max_px = 12.0f;
+            }
+        }
+        u.has_mv = use_mv ? 1u : 0u;
+        u.mv_scale_x = use_mv ? params->mv_scale_x : 0.0f;
+        u.mv_scale_y = use_mv ? params->mv_scale_y : 0.0f;
+        u.fg_static_mv_max_px = use_mv ? fg_static_mv_max_px : 0.0f;
+
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx->pso_warp];
         [enc setTexture:color_in_tex atIndex:0];
         [enc setTexture:color_out_tex atIndex:1];
         [enc setTexture:depth_tex atIndex:2];
         [enc setTexture:ui_texture atIndex:3];
+        [enc setTexture:mv_texture atIndex:4];
         [enc setBytes:&u length:sizeof(u) atIndex:0];
         [enc dispatchThreads:MTLSizeMake(params->width, params->height, 1)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
@@ -735,6 +789,19 @@ bool metal_reflex_encode_frame_warp_ex(
         pthread_mutex_unlock(&ctx->lock);
         return true;
     }
+}
+
+bool metal_reflex_encode_frame_warp_ex(
+    MetalReflexContext *ctx,
+    void *mtl_command_buffer,
+    void *color_in,
+    void *depth_in,
+    void *ui_tex,
+    void *color_out,
+    const MetalReflexWarpParams *params
+) {
+    return metal_reflex_encode_frame_warp_mv(
+        ctx, mtl_command_buffer, color_in, depth_in, NULL, ui_tex, color_out, params);
 }
 
 bool metal_reflex_encode_frame_warp(
@@ -856,19 +923,32 @@ static float reflex_decode_depth_ndc_host(
 }
 
 // Must be called with ctx->lock held.
+// v1.0: asymmetric temporal EMA on the auto foreground-lock suggestion.
+// - 0 -> first valid cluster: immediate snap (preserves instant Scene A lock).
+// - valid -> valid: alpha = 0.18 EMA removes frame-to-frame ground-plane jitter.
+// - valid -> empty scene: immediate reset to 0 (preserves instant Scene B release).
 static void reflex_apply_fg_suggestion_locked(MetalReflexContext *ctx, float raw_ndc) {
     ctx->suggested_fg_lock_ndc_raw =
         (isfinite(raw_ndc) && raw_ndc > 0.0f) ? raw_ndc : 0.0f;
     if (!(ctx->suggested_fg_lock_ndc_raw > 0.0f)) {
+        ctx->suggested_fg_lock_ndc_smooth = 0.0f;
         ctx->suggested_fg_lock_ndc = 0.0f;
         ctx->suggested_fg_lock_depth_m = 0.0f;
         return;
     }
-    ctx->suggested_fg_lock_ndc = ctx->suggested_fg_lock_ndc_raw;
+    const float prev = ctx->suggested_fg_lock_ndc_smooth;
+    if (prev > 0.0f) {
+        ctx->suggested_fg_lock_ndc_smooth =
+            prev + 0.18f * (ctx->suggested_fg_lock_ndc_raw - prev);
+    } else {
+        ctx->suggested_fg_lock_ndc_smooth = ctx->suggested_fg_lock_ndc_raw;
+    }
+    const float smoothed = ctx->suggested_fg_lock_ndc_smooth;
+    ctx->suggested_fg_lock_ndc = smoothed;
     ctx->suggested_fg_lock_depth_m = 0.0f;
     if (ctx->fg_decode_planes_valid) {
         float z = reflex_decode_depth_ndc_host(
-            ctx->suggested_fg_lock_ndc_raw, ctx->fg_decode_near,
+            smoothed, ctx->fg_decode_near,
             ctx->fg_decode_far, ctx->fg_decode_reversed);
         if (isfinite(z) && z > 0.0f) {
             float cut = z;
@@ -1648,24 +1728,47 @@ bool metal_reflex_compute_lead_warp(
     const float yaw_out = (float)ctx->smooth_warp_yaw_rad;
     const float pitch_out = (float)ctx->smooth_warp_pitch_rad;
 
+    // v1.0 idle overscan release: after the filtered warp has stayed near zero
+    // for >= 0.25 s, smoothly slew the overscan envelope back to 1.0000x so a
+    // stationary camera pays zero zoom and zero warp overhead.
+    const bool warp_near_rest =
+        fabsf(yaw_out) < 0.00015f && fabsf(pitch_out) < 0.00015f;
+    bool idle_release = false;
+    if (warp_near_rest) {
+        if (!ctx->warp_idle_tracking) {
+            ctx->warp_idle_tracking = true;
+            ctx->warp_idle_since_s = now_s;
+        } else if (now_s - ctx->warp_idle_since_s >= 0.25) {
+            idle_release = true;
+        }
+    } else {
+        ctx->warp_idle_tracking = false;
+    }
+
     // Steady zero-punch overscan envelope:
     // NEVER jump zoom in 1 frame (an instantaneous 1.00->1.09x zoom shifts border
     // objects by 80+ px in 8 ms and looks like a camera quake!). Instead, once
     // calibration is active, hold a steady imperceptible overscan margin matching
     // max_warp (~1.048x) with ultra-gentle slew (0.04/s); mirrored-blur fallback
-    // seamlessly covers any transient while slewing in.
+    // seamlessly covers any transient while slewing in. At rest >= 0.25 s the
+    // envelope releases smoothly at 0.25/s (1.046x -> 1.0000x in ~0.18 s) back
+    // to exact 1.0000x so a stationary camera pays zero zoom overhead.
     const bool warp_armed = (ctx->mouse_calib_samples >= 4u || ctx->camera_gain_confidence > 0.05);
-    const float target_zoom = warp_armed
+    const float steady_zoom = warp_armed
         ? metal_reflex_compute_required_overscan((float)max_warp, 0.0f, fov_y_rad, aspect, (float)max_overscan_cap)
         : 1.0f;
+    const float target_zoom = idle_release ? 1.0f : steady_zoom;
     if (ctx->smooth_overscan_zoom < 1.0) ctx->smooth_overscan_zoom = 1.0;
-    const double z_step = 0.04 * dt_s;
     if ((double)target_zoom > ctx->smooth_overscan_zoom) {
-        ctx->smooth_overscan_zoom += z_step;
-        if (ctx->smooth_overscan_zoom > (double)target_zoom) ctx->smooth_overscan_zoom = (double)target_zoom;
+        ctx->smooth_overscan_zoom += 0.04 * dt_s;
+        if (ctx->smooth_overscan_zoom > (double)target_zoom) {
+            ctx->smooth_overscan_zoom = (double)target_zoom;
+        }
     } else if ((double)target_zoom < ctx->smooth_overscan_zoom) {
-        ctx->smooth_overscan_zoom -= z_step;
-        if (ctx->smooth_overscan_zoom < (double)target_zoom) ctx->smooth_overscan_zoom = (double)target_zoom;
+        ctx->smooth_overscan_zoom -= 0.25 * dt_s;
+        if (ctx->smooth_overscan_zoom < (double)target_zoom) {
+            ctx->smooth_overscan_zoom = (double)target_zoom;
+        }
     }
 
     out_params->delta_yaw_rad = yaw_out;
@@ -1818,8 +1921,11 @@ float metal_reflex_get_suggested_fg_lock_depth(
     ctx->fg_decode_far = far_plane;
     ctx->fg_decode_reversed = depth_reversed_z;
     ctx->fg_decode_planes_valid = true;
-    const float raw = ctx->suggested_fg_lock_ndc_raw;
+    const float raw = (ctx->suggested_fg_lock_ndc_smooth > 0.0f)
+        ? ctx->suggested_fg_lock_ndc_smooth
+        : ctx->suggested_fg_lock_ndc_raw;
     if (!(isfinite(raw) && raw > 0.0f)) {
+        ctx->suggested_fg_lock_ndc_smooth = 0.0f;
         ctx->suggested_fg_lock_ndc = 0.0f;
         ctx->suggested_fg_lock_depth_m = 0.0f;
         pthread_mutex_unlock(&ctx->lock);
