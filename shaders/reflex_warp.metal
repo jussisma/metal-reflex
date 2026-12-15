@@ -43,8 +43,18 @@ static inline float reflex_read_depth(
     return depth_tex.read(uint2(p)).r;
 }
 
+static inline float reflex_read_depth_px(
+    texture2d<float, access::read> depth_tex,
+    int2 p,
+    int2 dims
+) {
+    p = clamp(p, int2(0, 0), dims - 1);
+    return depth_tex.read(uint2(p)).r;
+}
+
 // Reflex 2: Late-latch camera reprojection warp with optional depth-aware
-// translational reprojection and crisp post-warp UI compositing.
+// translational reprojection, foreground-protected bilateral edge handling and
+// crisp post-warp UI compositing.
 //
 // Camera convention:
 //   Old camera at origin looking +Z; new camera pose is related to old by
@@ -57,6 +67,14 @@ static inline float reflex_read_depth(
 //   s <- (depth_z(project(P_old(s))) - delta_pos.z) / (R * ray_new).z
 // Pure rotation is exact (depth-independent) and falls back cleanly when
 // depth_in is not supplied.
+//
+// v0.3 foreground protection:
+//   A 3x3 depth gradient around the resolved old-frame sample detects
+//   foreground/background silhouettes. On discontinuity pixels colour is
+//   gathered with a 3x3 depth-similarity bilateral filter so foreground edges
+//   never smear across background disocclusions during fast camera turns.
+//   Out-of-bounds disocclusion strips use a bilateral directional edge fill
+//   (spatial + depth similarity) instead of a plain clamp/extension.
 kernel void reflex_frame_warp(
     texture2d<float, access::sample> color_in [[texture(0)]],
     texture2d<float, access::write> color_out [[texture(1)]],
@@ -92,6 +110,7 @@ kernel void reflex_frame_warp(
     float inv_z = 1.0f / max(d.z, 1e-4f);
     float2 old_uv = float2((d.x * inv_z) * inv_tan_x, (d.y * inv_z) * inv_tan_y) * 0.5f + 0.5f;
 
+    float depth_expected = 0.0f;
     if (u.has_depth != 0u) {
         const float3 T = float3(u.delta_pos_x, u.delta_pos_y, u.delta_pos_z);
         const float dz = max(d.z, 1e-4f);
@@ -114,18 +133,129 @@ kernel void reflex_frame_warp(
             const float3 p = T + s * d;
             if (p.z > 1e-4f) {
                 old_uv = float2((p.x / p.z) * inv_tan_x, (p.y / p.z) * inv_tan_y) * 0.5f + 0.5f;
+                depth_expected = p.z;
             }
         }
     }
 
     const bool oob = (old_uv.x < 0.0f || old_uv.x > 1.0f || old_uv.y < 0.0f || old_uv.y > 1.0f);
     const float2 clamped = clamp(old_uv, float2(0.0f), float2(1.0f));
-    float4 c = color_in.sample(lin, clamped);
+
+    const int2 ddims = int2((int)depth_in.get_width(), (int)depth_in.get_height());
+    const int2 cpx = clamp(
+        int2(floor(clamped * float2((float)ddims.x, (float)ddims.y))),
+        int2(0, 0), ddims - 1);
+
+    float4 c;
+    float z_ref = 0.0f;
+    bool have_z_ref = false;
+    bool edge_discontinuity = false;
+
+    if (u.has_depth != 0u) {
+        z_ref = reflex_decode_depth(reflex_read_depth_px(depth_in, cpx, ddims), u);
+        have_z_ref = true;
+
+        // 3x3 depth gradient: relative view-space Z span around the old sample.
+        if (!oob) {
+            float zmin = z_ref;
+            float zmax = z_ref;
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    if (ox == 0 && oy == 0) continue;
+                    const float zq = reflex_decode_depth(
+                        reflex_read_depth_px(depth_in, cpx + int2(ox, oy), ddims), u);
+                    zmin = min(zmin, zq);
+                    zmax = max(zmax, zq);
+                }
+            }
+            const float span = (zmax - zmin) / max(z_ref, 1e-4f);
+            edge_discontinuity = (span > 0.035f);
+            if (depth_expected > 1e-4f &&
+                fabs(z_ref - depth_expected) > 0.02f * max(z_ref, 1e-4f)) {
+                // Fixed-point solve landed in an occluded/disoccluded region:
+                // resolve the surface with the 3x3 hypothesis search below.
+                edge_discontinuity = true;
+            }
+        }
+
+        if (edge_discontinuity) {
+            // Foreground protection on silhouettes: test each 3x3 depth
+            // hypothesis against the old depth buffer and pick the nearest
+            // consistent surface along the new view ray. This keeps foreground
+            // edges attached to the foreground and lets disoccluded background
+            // pixels resolve to the background depth behind the silhouette.
+            const float3 T = float3(u.delta_pos_x, u.delta_pos_y, u.delta_pos_z);
+            const float dz = max(d.z, 1e-4f);
+            float best_z = 1e30f;
+            float2 best_uv = clamped;
+            bool found = false;
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const int2 q = clamp(cpx + int2(ox, oy), int2(0, 0), ddims - 1);
+                    const float zc = reflex_decode_depth(reflex_read_depth_px(depth_in, q, ddims), u);
+                    if (!(zc < best_z)) continue;
+                    const float sc = (zc - T.z) / dz;
+                    if (!(sc > 0.0f)) continue;
+                    const float3 pc = T + sc * d;
+                    const float2 cuv = float2((pc.x / pc.z) * inv_tan_x,
+                                              (pc.y / pc.z) * inv_tan_y) * 0.5f + 0.5f;
+                    if (cuv.x < 0.0f || cuv.x > 1.0f || cuv.y < 0.0f || cuv.y > 1.0f) continue;
+                    const int2 qc = clamp(
+                        int2(floor(cuv * float2((float)ddims.x, (float)ddims.y))),
+                        int2(0, 0), ddims - 1);
+                    const float zchk = reflex_decode_depth(
+                        reflex_read_depth_px(depth_in, qc, ddims), u);
+                    if (fabs(zchk - zc) <= 0.02f * max(zc, 1e-4f)) {
+                        best_z = zc;
+                        best_uv = cuv;
+                        found = true;
+                    }
+                }
+            }
+            if (found) {
+                old_uv = best_uv;
+                z_ref = best_z;
+                edge_discontinuity = true;
+            }
+
+            // Bilateral 3x3 colour gather around the resolved old-frame sample:
+            // taps across the silhouette are rejected by depth similarity.
+            const float2 gclamped = clamp(old_uv, float2(0.0f), float2(1.0f));
+            const int2 gcpx = clamp(
+                int2(floor(gclamped * float2((float)ddims.x, (float)ddims.y))),
+                int2(0, 0), ddims - 1);
+            float4 acc = float4(0.0f);
+            float wsum = 0.0f;
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const int2 q = clamp(gcpx + int2(ox, oy), int2(0, 0), ddims - 1);
+                    const float zq = reflex_decode_depth(reflex_read_depth_px(depth_in, q, ddims), u);
+                    const float rel = fabs(zq - z_ref) / max(z_ref, 1e-4f);
+                    const float depth_w = saturate(1.0f - rel / 0.06f);
+                    const float spatial_w = (ox == 0 && oy == 0) ? 1.0f
+                                          : ((ox == 0 || oy == 0) ? 0.6f : 0.35f);
+                    const float w = spatial_w * depth_w;
+                    if (w > 0.0f) {
+                        const float2 quv = (float2(q) + 0.5f) /
+                                           float2((float)ddims.x, (float)ddims.y);
+                        acc += color_in.sample(lin, quv) * w;
+                        wsum += w;
+                    }
+                }
+            }
+            c = (wsum > 1e-5f) ? (acc / wsum) : color_in.sample(lin, gclamped);
+        } else {
+            c = color_in.sample(lin, clamped);
+        }
+    } else {
+        c = color_in.sample(lin, clamped);
+    }
 
     if (oob) {
-        // Directional edge-extension fill: pull colour inward from the valid
-        // border along the exposure direction so newly revealed strips don't
-        // streak or show hard clamp bands.
+        // Bilateral edge-aware directional fill: pull colour inward from the
+        // valid border along the exposure direction, weighting taps by spatial
+        // falloff AND depth similarity so newly revealed background strips
+        // don't smear adjacent foreground pixels.
         const float2 step_uv = inv_size;
         float2 inward = float2((old_uv.x < 0.0f) ? 1.0f : ((old_uv.x > 1.0f) ? -1.0f : 0.0f),
                                (old_uv.y < 0.0f) ? 1.0f : ((old_uv.y > 1.0f) ? -1.0f : 0.0f));
@@ -134,13 +264,38 @@ kernel void reflex_frame_warp(
         const float2 lo = float2(0.0f);
         const float2 hi = float2(1.0f);
 
-        float4 acc = c * 0.28f;
-        acc += color_in.sample(lin, clamp(clamped + inward * step_uv * 1.0f, lo, hi)) * 0.20f;
-        acc += color_in.sample(lin, clamp(clamped + inward * step_uv * 2.0f, lo, hi)) * 0.14f;
-        acc += color_in.sample(lin, clamp(clamped + inward * step_uv * 3.0f, lo, hi)) * 0.08f;
-        acc += color_in.sample(lin, clamp(clamped + lateral * step_uv, lo, hi)) * 0.15f;
-        acc += color_in.sample(lin, clamp(clamped - lateral * step_uv, lo, hi)) * 0.15f;
-        c = acc;
+        float4 acc = float4(0.0f);
+        float wsum = 0.0f;
+
+        // Center tap (clamped border pixel).
+        {
+            const float sw = 0.28f;
+            acc += c * sw;
+            wsum += sw;
+        }
+
+        const float spatial_w[5] = { 0.20f, 0.14f, 0.08f, 0.15f, 0.15f };
+        const float2 taps[5] = {
+            inward * step_uv * 1.0f,
+            inward * step_uv * 2.0f,
+            inward * step_uv * 3.0f,
+            lateral * step_uv,
+            -lateral * step_uv
+        };
+        for (int i = 0; i < 5; ++i) {
+            const float2 tuv = clamp(clamped + taps[i], lo, hi);
+            float w = spatial_w[i];
+            if (have_z_ref) {
+                const float zt = reflex_decode_depth(reflex_read_depth(depth_in, tuv), u);
+                const float rel = fabs(zt - z_ref) / max(z_ref, 1e-4f);
+                w *= saturate(1.0f - rel / 0.06f);
+            }
+            if (w > 0.0f) {
+                acc += color_in.sample(lin, tuv) * w;
+                wsum += w;
+            }
+        }
+        c = (wsum > 1e-5f) ? (acc / wsum) : color_in.sample(lin, clamped);
     }
 
     float3 rgb = c.rgb;

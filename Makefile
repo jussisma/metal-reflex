@@ -4,7 +4,7 @@ FRAMEWORKS := -framework Foundation -framework Metal
 DYLIB_ARCHS := -arch arm64 -arch x86_64
 SHADER_EMBED := build/reflex_shader_embed.h
 
-.PHONY: all test clean
+.PHONY: all test bench clean
 
 all: build/libmetal_reflex.dylib build/test_reflex_gpu
 
@@ -30,6 +30,12 @@ build/test_reflex_gpu: tests/test_reflex_gpu.m build/libmetal_reflex.dylib | bui
 
 test: build/test_reflex_gpu
 	./build/test_reflex_gpu
+
+build/reflex_bench: tools/reflex_bench.m build/libmetal_reflex.dylib | build
+	$(CC) $(CFLAGS) tools/reflex_bench.m -Lbuild -lmetal_reflex -Wl,-rpath,@executable_path $(FRAMEWORKS) -o $@
+
+bench: build/reflex_bench
+	./build/reflex_bench
 
 clean:
 	rm -rf build

@@ -107,6 +107,99 @@ static float ndc_depth_from_z(float z, float n, float f, bool reversed) {
     return (f - f * n / z) / (f - n);
 }
 
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+    return (x < y) ? -1 : ((x > y) ? 1 : 0);
+}
+
+static double median_double(double *v, int n) {
+    qsort(v, (size_t)n, sizeof(double), cmp_double);
+    return v[n / 2];
+}
+
+static void spin_ms(double ms) {
+    uint64_t end = now_ns() + (uint64_t)(ms * 1e6);
+    volatile uint64_t x = 0;
+    while (now_ns() < end) x++;
+    (void)x;
+}
+
+static void bg_pattern(float x, float y, float rgb[3]) {
+    float a = 0.5f + 0.5f * sinf(x * 2.4f + y * 1.7f);
+    float b = 0.5f + 0.5f * sinf(x * 3.1f - y * 2.2f + 1.3f);
+    float c = 0.5f + 0.5f * cosf(x * 1.3f + y * 3.3f + 0.7f);
+    rgb[0] = 0.08f + 0.22f * a;
+    rgb[1] = 0.35f + 0.50f * b;
+    rgb[2] = 0.35f + 0.50f * c;
+}
+
+// Scene fixed in old-camera coordinates: patterned background plane at z=10,
+// solid red foreground card at z=4 spanning x in [-1,1], y in [-0.7,0.7].
+// Camera pose: p_old = R_y(yaw) * R_x(pitch) * p_new + pos.
+static void render_fg_scene(
+    uint8_t *rgba, float *depth_ndc, uint32_t w, uint32_t h,
+    float yaw, float pitch, const float pos[3],
+    float fov_y, float near_p, float far_p
+) {
+    const float tan_y = tanf(fov_y * 0.5f);
+    const float tan_x = tan_y * ((float)w / (float)h);
+    const float cy = cosf(yaw), sy = sinf(yaw);
+    const float cp = cosf(pitch), sp = sinf(pitch);
+    const float px = pos[0], py = pos[1], pz = pos[2];
+
+    for (uint32_t y = 0; y < h; ++y) {
+        float ndc_y = (((float)y + 0.5f) / (float)h) * 2.0f - 1.0f;
+        for (uint32_t x = 0; x < w; ++x) {
+            float ndc_x = (((float)x + 0.5f) / (float)w) * 2.0f - 1.0f;
+            float rx = ndc_x * tan_x, ry = ndc_y * tan_y, rz = 1.0f;
+            float inv = 1.0f / sqrtf(rx * rx + ry * ry + rz * rz);
+            rx *= inv; ry *= inv; rz *= inv;
+
+            float qy = cp * ry - sp * rz;
+            float qz = sp * ry + cp * rz;
+            float dx = cy * rx + sy * qz;
+            float dy = qy;
+            float dz = -sy * rx + cy * qz;
+
+            float z_hit = far_p;
+            float rgb[3] = { 0.0f, 0.0f, 0.0f };
+
+            // Background plane at world z = 10.
+            if (fabsf(dz) > 1e-6f) {
+                float s = (10.0f - pz) / dz;
+                if (s > 1e-4f) {
+                    float wx = px + s * dx;
+                    float wy = py + s * dy;
+                    z_hit = pz + s * dz;
+                    bg_pattern(wx, wy, rgb);
+                }
+            }
+            // Foreground card plane at world z = 4.
+            if (fabsf(dz) > 1e-6f) {
+                float s = (4.0f - pz) / dz;
+                if (s > 1e-4f) {
+                    float wx = px + s * dx;
+                    float wy = py + s * dy;
+                    if (fabsf(wx) <= 1.0f && fabsf(wy) <= 0.7f && z_hit > 4.0f) {
+                        z_hit = 4.0f;
+                        rgb[0] = 0.92f; rgb[1] = 0.06f; rgb[2] = 0.06f;
+                    }
+                }
+            }
+
+            size_t idx = ((size_t)y * w + x) * 4;
+            rgba[idx + 0] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, rgb[0])) * 255.0f);
+            rgba[idx + 1] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, rgb[1])) * 255.0f);
+            rgba[idx + 2] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, rgb[2])) * 255.0f);
+            rgba[idx + 3] = 255;
+            if (depth_ndc) {
+                depth_ndc[(size_t)y * w + x] = ndc_depth_from_z(z_hit, near_p, far_p, true);
+            }
+        }
+    }
+}
+
 static void ui_put(uint8_t *ui, uint32_t w, uint32_t h,
                    int x0, int y0, int x1, int y1,
                    uint8_t r, uint8_t g, uint8_t b) {
@@ -188,6 +281,70 @@ static double interior_psnr_excluding_ui(
     return mse < 1e-9 ? 99.0 : 10.0 * log10((255.0 * 255.0) / mse);
 }
 
+static bool run_mode_trial(
+    id<MTLDevice> device,
+    id<MTLCommandQueue> queue,
+    id<MTLTexture> tex_in,
+    id<MTLTexture> tex_out,
+    const MetalReflexWarpParams *wp,
+    MetalReflexMode mode,
+    int frames,
+    int passes,
+    MetalReflexStats *out_stats
+) {
+    MetalReflexConfig mcfg = {
+        .max_frames_in_flight = (mode == METAL_REFLEX_MODE_OFF) ? 3u : 2u,
+        .safety_margin_ms = 1.25,
+        .ema_alpha = 0.25,
+        .enable_frame_warp = true,
+        .target_fps = 0.0,
+    };
+    MetalReflexContext *mctx = metal_reflex_create((__bridge void *)device, &mcfg);
+    if (!mctx) return false;
+    metal_reflex_set_mode(mctx, mode);
+
+    for (int phase = 0; phase < 2; ++phase) {
+        const int count = (phase == 0) ? 6 : frames;
+        id<MTLCommandBuffer> ring[3] = {nil, nil, nil};
+        id<MTLCommandBuffer> submitted[64] = {nil};
+        int ring_slot = 0;
+        if (count > 64) return false;
+        for (int f = 0; f < count; ++f) {
+            if (mode == METAL_REFLEX_MODE_OFF && ring[ring_slot]) {
+                [ring[ring_slot] waitUntilCompleted];
+            }
+            metal_reflex_sleep(mctx);
+            metal_reflex_mark_sim_start(mctx);
+            spin_ms(0.35);
+            id<MTLCommandBuffer> fcb = [queue commandBuffer];
+            for (int p = 0; p < passes; ++p) {
+                if (!metal_reflex_encode_frame_warp(mctx, (__bridge void *)fcb,
+                        (__bridge void *)tex_in, (__bridge void *)tex_out, wp)) {
+                    metal_reflex_destroy(mctx);
+                    return false;
+                }
+            }
+            metal_reflex_mark_sim_end(mctx);
+            metal_reflex_attach_command_buffer(mctx, (__bridge void *)fcb);
+            [fcb commit];
+            submitted[f] = fcb;
+            if (mode == METAL_REFLEX_MODE_OFF) {
+                ring[ring_slot] = fcb;
+                ring_slot = (ring_slot + 1) % 3;
+            }
+        }
+        for (int f = 0; f < count; ++f) {
+            if (submitted[f]) [submitted[f] waitUntilCompleted];
+        }
+        if (phase == 0) {
+            metal_reflex_reset_latency_stats(mctx);
+        }
+    }
+    metal_reflex_get_stats(mctx, out_stats);
+    metal_reflex_destroy(mctx);
+    return true;
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -239,19 +396,22 @@ int main(void) {
             .aspect = (float)W / (float)H,
         };
 
-        // Warm up the pipeline, then average several GPU-timed dispatches.
+        // Warm up the pipeline, then take the median of GPU-timed dispatches so
+        // occasional OS/GPU DVFS outliers don't skew the measurement.
         {
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)cb, (__bridge void *)tex_in,
-                                                (__bridge void *)tex_out, &wp)) {
-                fprintf(stderr, "Warmup warp encode failed\n");
-                return 3;
+            for (int w = 0; w < 3; ++w) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)cb, (__bridge void *)tex_in,
+                                                    (__bridge void *)tex_out, &wp)) {
+                    fprintf(stderr, "Warmup warp encode failed\n");
+                    return 3;
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
             }
-            [cb commit];
-            [cb waitUntilCompleted];
         }
-        double warp_gpu_sum = 0.0, warp_gpu_max = 0.0;
-        const int WARP_TIMING_ITERS = 5;
+        double warp_samples[11];
+        const int WARP_TIMING_ITERS = 11;
         for (int i = 0; i < WARP_TIMING_ITERS; ++i) {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)cb, (__bridge void *)tex_in,
@@ -261,11 +421,10 @@ int main(void) {
             }
             [cb commit];
             [cb waitUntilCompleted];
-            double t = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
-            warp_gpu_sum += t;
-            if (t > warp_gpu_max) warp_gpu_max = t;
+            warp_samples[i] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
-        double warp_gpu_avg_ms = warp_gpu_sum / (double)WARP_TIMING_ITERS;
+        double warp_gpu_avg_ms = median_double(warp_samples, WARP_TIMING_ITERS);
+        double warp_gpu_max = warp_samples[WARP_TIMING_ITERS - 1];
 
         [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
         double warp_psnr = interior_psnr(out_cpu, gt_cpu, W, H);
@@ -338,8 +497,8 @@ int main(void) {
             [cb commit];
             [cb waitUntilCompleted];
         }
-        double depth_gpu_sum = 0.0;
-        const int DEPTH_TIMING_ITERS = 5;
+        double depth_samples[11];
+        const int DEPTH_TIMING_ITERS = 11;
         for (int i = 0; i < DEPTH_TIMING_ITERS; ++i) {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
             if (!metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)cb, (__bridge void *)tex_in,
@@ -350,9 +509,9 @@ int main(void) {
             }
             [cb commit];
             [cb waitUntilCompleted];
-            depth_gpu_sum += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            depth_samples[i] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
-        double depth_gpu_avg_ms = depth_gpu_sum / (double)DEPTH_TIMING_ITERS;
+        double depth_gpu_avg_ms = median_double(depth_samples, DEPTH_TIMING_ITERS);
 
         [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
 
@@ -516,6 +675,294 @@ int main(void) {
             return 7;
         }
         metal_reflex_destroy(cap_ctx);
+
+        // --- Test 5: Mode selection + OFF vs ON vs ON_PLUS_BOOST latency percentiles ---
+        MetalReflexMode default_mode = metal_reflex_get_mode(ctx);
+        metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_ON_PLUS_BOOST);
+        MetalReflexMode boost_mode = metal_reflex_get_mode(ctx);
+        metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_OFF);
+        MetalReflexMode off_mode = metal_reflex_get_mode(ctx);
+        metal_reflex_set_mode(ctx, METAL_REFLEX_MODE_ON);
+        if (default_mode != METAL_REFLEX_MODE_ON ||
+            boost_mode != METAL_REFLEX_MODE_ON_PLUS_BOOST ||
+            off_mode != METAL_REFLEX_MODE_OFF ||
+            metal_reflex_get_mode(ctx) != METAL_REFLEX_MODE_ON) {
+            fprintf(stderr, "FAIL: mode get/set mismatch\n");
+            return 8;
+        }
+
+        MetalReflexStats mode_stats[3];
+        const MetalReflexMode modes[3] = {
+            METAL_REFLEX_MODE_OFF, METAL_REFLEX_MODE_ON, METAL_REFLEX_MODE_ON_PLUS_BOOST
+        };
+        const char *mode_names[3] = { "OFF", "ON", "ON_PLUS_BOOST" };
+        const int MODE_FRAMES = 40;
+        const int MODE_PASSES = 80;
+        for (int mi = 0; mi < 3; ++mi) {
+            if (!run_mode_trial(device, queue, tex_in, tex_out, &wp, modes[mi],
+                                MODE_FRAMES, MODE_PASSES, &mode_stats[mi])) {
+                fprintf(stderr, "FAIL: mode trial failed\n");
+                return 8;
+            }
+            printf("  [Reflex 1 Mode %-14s] p50=%.3f ms p95=%.3f ms p99=%.3f ms min=%.3f ms (frames=%d | ema_gpu=%.3f p90_gpu=%.3f ema_cpu=%.3f)\n",
+                   mode_names[mi],
+                   mode_stats[mi].p50_latency_ms, mode_stats[mi].p95_latency_ms,
+                   mode_stats[mi].p99_latency_ms, mode_stats[mi].min_latency_ms,
+                   MODE_FRAMES, mode_stats[mi].ema_gpu_ms, mode_stats[mi].p90_gpu_ms,
+                   mode_stats[mi].ema_cpu_sim_ms);
+            if (!(mode_stats[mi].p50_latency_ms > 0.0) ||
+                !(mode_stats[mi].p95_latency_ms >= mode_stats[mi].p50_latency_ms) ||
+                !(mode_stats[mi].p99_latency_ms >= mode_stats[mi].p95_latency_ms) ||
+                !(mode_stats[mi].min_latency_ms > 0.0) ||
+                mode_stats[mi].min_latency_ms > mode_stats[mi].p50_latency_ms + 1e-6) {
+                fprintf(stderr, "FAIL: latency percentiles invalid for mode %s\n", mode_names[mi]);
+                return 8;
+            }
+        }
+        if (!(mode_stats[1].p50_latency_ms < mode_stats[0].p50_latency_ms)) {
+            fprintf(stderr, "FAIL: ON latency (%.3f ms) not below OFF (%.3f ms)\n",
+                    mode_stats[1].p50_latency_ms, mode_stats[0].p50_latency_ms);
+            return 8;
+        }
+        if (!(mode_stats[2].p50_latency_ms <= mode_stats[1].p50_latency_ms + 0.20)) {
+            fprintf(stderr, "FAIL: ON_PLUS_BOOST latency (%.3f ms) not <= ON (%.3f ms)\n",
+                    mode_stats[2].p50_latency_ms, mode_stats[1].p50_latency_ms);
+            return 8;
+        }
+        printf("  [Reflex 1 Mode Summary] OFF->ON saved p50=%.3f ms p95=%.3f ms p99=%.3f ms | ON->BOOST p50 delta=%.3f ms\n",
+               mode_stats[0].p50_latency_ms - mode_stats[1].p50_latency_ms,
+               mode_stats[0].p95_latency_ms - mode_stats[1].p95_latency_ms,
+               mode_stats[0].p99_latency_ms - mode_stats[1].p99_latency_ms,
+               mode_stats[1].p50_latency_ms - mode_stats[2].p50_latency_ms);
+
+        // --- Test 6: MFG residual warp helper (unit + GPU warp) ---
+        {
+            MetalReflexMfgWarpInput mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.width = W; mi.height = H;
+            mi.fov_y_rad = fov_y; mi.aspect = (float)W / (float)H;
+            mi.interpolation_t = 0.5f;
+            mi.delta_yaw_rad = 0.06f;
+            mi.delta_pitch_rad = -0.02f;
+            mi.delta_pos[0] = 0.20f; mi.delta_pos[1] = -0.10f; mi.delta_pos[2] = 0.08f;
+            mi.near_plane = 0.1f; mi.far_plane = 100.0f;
+            mi.depth_reversed_z = true; mi.has_depth = true;
+            MetalReflexWarpParams mparam;
+            if (!metal_reflex_compute_mfg_residual_warp(&mi, &mparam)) {
+                fprintf(stderr, "FAIL: mfg residual helper rejected valid input\n");
+                return 9;
+            }
+            if (fabsf(mparam.delta_yaw_rad - 0.03f) > 1e-6f ||
+                fabsf(mparam.delta_pitch_rad + 0.01f) > 1e-6f ||
+                fabsf(mparam.delta_pos[0] - 0.10f) > 1e-6f ||
+                fabsf(mparam.delta_pos[1] + 0.05f) > 1e-6f ||
+                fabsf(mparam.delta_pos[2] - 0.04f) > 1e-6f ||
+                !mparam.depth_reversed_z || mparam.near_plane != 0.1f ||
+                mparam.far_plane != 100.0f) {
+                fprintf(stderr, "FAIL: mfg residual half-t mismatch\n");
+                return 9;
+            }
+            // Angular velocity * time overrides delta.
+            MetalReflexMfgWarpInput mv = mi;
+            mv.interpolation_t = 0.25f;
+            mv.angular_vel_yaw_rad_s = 1.2f;
+            mv.angular_vel_pitch_rad_s = -0.4f;
+            mv.time_since_last_real_frame_s = 0.1f;
+            if (!metal_reflex_compute_mfg_residual_warp(&mv, &mparam)) {
+                fprintf(stderr, "FAIL: mfg velocity input rejected\n");
+                return 9;
+            }
+            if (fabsf(mparam.delta_yaw_rad - 0.09f) > 1e-5f ||
+                fabsf(mparam.delta_pitch_rad + 0.03f) > 1e-5f ||
+                fabsf(mparam.delta_pos[0] - 0.15f) > 1e-5f) {
+                fprintf(stderr, "FAIL: mfg velocity residual mismatch (yaw=%.5f pitch=%.5f)\n",
+                        mparam.delta_yaw_rad, mparam.delta_pitch_rad);
+                return 9;
+            }
+            MetalReflexMfgWarpInput bad = mi;
+            if (metal_reflex_compute_mfg_residual_warp(NULL, &mparam) ||
+                metal_reflex_compute_mfg_residual_warp(&mi, NULL)) {
+                fprintf(stderr, "FAIL: mfg helper accepted NULL\n");
+                return 9;
+            }
+            bad.width = 0;
+            if (metal_reflex_compute_mfg_residual_warp(&bad, &mparam)) {
+                fprintf(stderr, "FAIL: mfg helper accepted width=0\n");
+                return 9;
+            }
+            bad = mi;
+            bad.near_plane = 50.0f; bad.far_plane = 10.0f;
+            if (metal_reflex_compute_mfg_residual_warp(&bad, &mparam)) {
+                fprintf(stderr, "FAIL: mfg helper accepted inverted depth planes\n");
+                return 9;
+            }
+
+            // GPU: generated frame at t * delta warped by residual -> final delta pose.
+            const float mfg_yaw_total = 4.0f * (float)M_PI / 180.0f;
+            const float mfg_pitch_total = -1.5f * (float)M_PI / 180.0f;
+            const float t = 0.5f;
+            render_panorama(old_cpu, W, H, t * mfg_yaw_total, t * mfg_pitch_total, fov_y);
+            render_panorama(gt_cpu, W, H, mfg_yaw_total, mfg_pitch_total, fov_y);
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:old_cpu bytesPerRow:W * 4];
+            MetalReflexMfgWarpInput gi = mi;
+            gi.interpolation_t = t;
+            gi.delta_yaw_rad = mfg_yaw_total;
+            gi.delta_pitch_rad = mfg_pitch_total;
+            memset(gi.delta_pos, 0, sizeof(gi.delta_pos));
+            gi.has_depth = false;
+            MetalReflexWarpParams gp;
+            if (!metal_reflex_compute_mfg_residual_warp(&gi, &gp)) {
+                fprintf(stderr, "FAIL: mfg GPU params failed\n");
+                return 9;
+            }
+            id<MTLCommandBuffer> mcb = [queue commandBuffer];
+            if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)mcb,
+                    (__bridge void *)tex_in, (__bridge void *)tex_out, &gp)) {
+                fprintf(stderr, "FAIL: mfg warp encode failed\n");
+                return 9;
+            }
+            [mcb commit];
+            [mcb waitUntilCompleted];
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            double mfg_psnr = interior_psnr(out_cpu, gt_cpu, W, H);
+            double mfg_unwarped = interior_psnr(old_cpu, gt_cpu, W, H);
+            printf("  [Reflex 2 MFG Residual Warp @ t=%.2f] unwarped_PSNR=%.2f dB -> warped_PSNR=%.2f dB (+%.2f dB)\n",
+                   t, mfg_unwarped, mfg_psnr, mfg_psnr - mfg_unwarped);
+            if (mfg_psnr < 50.0) {
+                fprintf(stderr, "FAIL: MFG residual warp PSNR too low (%.2f dB)\n", mfg_psnr);
+                return 9;
+            }
+        }
+
+        // --- Test 7: Foreground-protected 3D warp (fast turn + parallax disocclusion) ---
+        {
+            uint8_t *fg_old = malloc((size_t)W * H * 4);
+            uint8_t *fg_gt = malloc((size_t)W * H * 4);
+            float *fg_depth = malloc((size_t)W * H * sizeof(float));
+            float *gt_depth = malloc((size_t)W * H * sizeof(float));
+            const float fg_yaw = 3.0f * (float)M_PI / 180.0f;
+            const float fg_pitch = -1.0f * (float)M_PI / 180.0f;
+            const float fg_pos[3] = { 0.010f, -0.004f, 0.002f };
+            const float zero_pos[3] = { 0.0f, 0.0f, 0.0f };
+            render_fg_scene(fg_old, fg_depth, W, H, 0.0f, 0.0f, zero_pos, fov_y,
+                            near_plane, far_plane);
+            render_fg_scene(fg_gt, gt_depth, W, H, fg_yaw, fg_pitch, fg_pos, fov_y,
+                            near_plane, far_plane);
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:fg_old bytesPerRow:W * 4];
+            [tex_depth replaceRegion:region mipmapLevel:0 withBytes:fg_depth bytesPerRow:W * 4];
+            MetalReflexWarpParams fwp = {
+                .width = W, .height = H,
+                .delta_yaw_rad = fg_yaw,
+                .delta_pitch_rad = fg_pitch,
+                .fov_y_rad = fov_y,
+                .aspect = (float)W / (float)H,
+                .delta_pos = { fg_pos[0], fg_pos[1], fg_pos[2] },
+                .depth_reversed_z = true,
+                .near_plane = near_plane,
+                .far_plane = far_plane,
+            };
+            {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)cb,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                        (__bridge void *)tex_out, &fwp)) {
+                    fprintf(stderr, "FAIL: fg warp encode failed\n");
+                    return 10;
+                }
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+            double fg_samples[11];
+            for (int i = 0; i < 11; ++i) {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)cb,
+                    (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                    (__bridge void *)tex_out, &fwp);
+                [cb commit];
+                [cb waitUntilCompleted];
+                fg_samples[i] = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+            }
+            double fg_gpu_avg = median_double(fg_samples, 11);
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+
+            size_t fg_bg_pixels = 0, fg_leaks = 0;
+            double mse_fg = 0.0, mse_fg_interior = 0.0, mse_bg_silhouette = 0.0;
+            size_t n_fg = 0, n_fg_interior = 0, n_sil = 0;
+            const float depth_mid = 0.5f * (ndc_depth_from_z(4.0f, near_plane, far_plane, true) +
+                                            ndc_depth_from_z(10.0f, near_plane, far_plane, true));
+            for (uint32_t y = 8; y < H - 8; ++y) {
+                for (uint32_t x = 8; x < W - 8; ++x) {
+                    size_t i = ((size_t)y * W + x);
+                    size_t idx = i * 4;
+                    double r = out_cpu[idx + 0] / 255.0;
+                    double g = out_cpu[idx + 1] / 255.0;
+                    double b = out_cpu[idx + 2] / 255.0;
+                    const bool gt_bg = (gt_depth[i] < depth_mid);
+                    if (gt_bg) {
+                        fg_bg_pixels++;
+                        // A broad foreground smear would colour thousands of
+                        // background pixels; only single-texel silhouette
+                        // quantization pixels are tolerated.
+                        if (r > 0.72 && g < 0.22 && b < 0.22) fg_leaks++;
+                    } else {
+                        n_fg++;
+                        for (int c = 0; c < 3; ++c) {
+                            double d = (double)out_cpu[idx + c] - (double)fg_gt[idx + c];
+                            mse_fg += d * d;
+                        }
+                        bool interior = true;
+                        for (int oy = -2; oy <= 2 && interior; ++oy) {
+                            for (int ox = -2; ox <= 2; ++ox) {
+                                if (gt_depth[(size_t)(y + oy) * W + (x + ox)] < depth_mid) {
+                                    interior = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (interior) {
+                            n_fg_interior++;
+                            for (int c = 0; c < 3; ++c) {
+                                double d = (double)out_cpu[idx + c] - (double)fg_gt[idx + c];
+                                mse_fg_interior += d * d;
+                            }
+                        }
+                    }
+                    // Background pixels that were occluded by the foreground in
+                    // the old frame (newly exposed parallax disocclusion).
+                    if (gt_bg && fg_depth[i] >= depth_mid) {
+                        for (int c = 0; c < 3; ++c) {
+                            double d = (double)out_cpu[idx + c] - (double)fg_gt[idx + c];
+                            mse_bg_silhouette += d * d; n_sil++;
+                        }
+                    }
+                }
+            }
+            double fg_psnr = n_fg ? 10.0 * log10((255.0 * 255.0) / (mse_fg / (double)n_fg)) : 99.0;
+            double fg_int_mse = n_fg_interior ? mse_fg_interior / (double)n_fg_interior : 0.0;
+            double fg_int_psnr = fg_int_mse < 1e-9
+                ? 99.0 : 10.0 * log10((255.0 * 255.0) / fg_int_mse);
+            double sil_psnr = n_sil ? 10.0 * log10((255.0 * 255.0) / (mse_bg_silhouette / (double)n_sil)) : 99.0;
+            printf("  [Reflex 2 Foreground-Protected Warp @ 1080p] gpu_avg=%.3f ms | bg_pixels=%zu fg_colour_leaks=%zu | fg_interior_PSNR=%.2f dB (full %.2f dB) | disoccluded_bg_samples=%zu sil_PSNR=%.2f dB\n",
+                   fg_gpu_avg, fg_bg_pixels, fg_leaks, fg_int_psnr, fg_psnr, n_sil, sil_psnr);
+            if (fg_gpu_avg >= 0.25) {
+                fprintf(stderr, "FAIL: fg warp GPU time too high (%.3f ms)\n", fg_gpu_avg);
+                return 10;
+            }
+            if (fg_leaks > 64 || fg_leaks * 10000 > fg_bg_pixels) {
+                fprintf(stderr, "FAIL: foreground colour smeared into %zu background pixels\n",
+                        fg_leaks);
+                return 10;
+            }
+            if (fg_int_psnr < 50.0) {
+                fprintf(stderr, "FAIL: foreground interior PSNR too low (%.2f dB)\n", fg_int_psnr);
+                return 10;
+            }
+            if (sil_psnr < 25.0) {
+                fprintf(stderr, "FAIL: disoccluded background PSNR too low (%.2f dB)\n", sil_psnr);
+                return 10;
+            }
+            free(fg_old); free(fg_gt); free(fg_depth); free(gt_depth);
+        }
 
         metal_reflex_destroy(ctx);
         free(old_cpu);

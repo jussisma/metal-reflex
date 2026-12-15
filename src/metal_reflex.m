@@ -39,6 +39,7 @@ typedef struct ReflexWarpUniforms {
 _Static_assert(sizeof(ReflexWarpUniforms) == 64, "shader uniform layout must stay 64 bytes");
 
 #define REFLEX_WINDOW METAL_REFLEX_ROLLING_WINDOW
+#define REFLEX_LATENCY_WINDOW METAL_REFLEX_LATENCY_WINDOW
 
 struct MetalReflexContext {
     id<MTLDevice> device;
@@ -47,6 +48,7 @@ struct MetalReflexContext {
     id<MTLTexture> dummy_depth;
     id<MTLTexture> dummy_ui;
     MetalReflexConfig config;
+    MetalReflexMode mode;
     pthread_mutex_t lock;
 
     uint64_t next_signal;
@@ -54,6 +56,8 @@ struct MetalReflexContext {
     uint64_t pending_sim_start_ns;
     uint64_t last_submit_ns;
     uint64_t last_frame_start_ns;
+    uint64_t predicted_gpu_end_ns;
+    uint32_t gpu_outstanding;
 
     double ema_cpu_sim_ms;
     double ema_gpu_ms;
@@ -65,6 +69,18 @@ struct MetalReflexContext {
     uint32_t gpu_window_count;
     uint32_t cpu_window_pos;
     uint32_t gpu_window_pos;
+
+    double latency_window[REFLEX_LATENCY_WINDOW];
+    uint32_t latency_window_count;
+    uint32_t latency_window_pos;
+    double p50_latency_ms;
+    double p95_latency_ms;
+    double p99_latency_ms;
+    double min_latency_ms;
+
+    uint64_t last_frame_interval_ns;
+    double ema_frame_interval_ms;
+    double boost_level; // 0..1 dynamic safety-margin tightening during input bursts
 
     double last_sleep_ms;
     double last_input_to_submit_ms;
@@ -93,10 +109,15 @@ static void sleep_ms_precise(double ms) {
     }
 }
 
-static double compute_p90(const double *window, uint32_t count) {
+static double compute_percentile_sorted(const double *sorted, uint32_t count, double pct) {
     if (count == 0) return 0.0;
-    if (count > REFLEX_WINDOW) count = REFLEX_WINDOW;
-    double sorted[REFLEX_WINDOW];
+    uint32_t rank = (uint32_t)ceil(pct * (double)count);
+    if (rank == 0) rank = 1;
+    if (rank > count) rank = count;
+    return sorted[rank - 1];
+}
+
+static void sort_window(const double *window, uint32_t count, double *sorted) {
     for (uint32_t i = 0; i < count; ++i) sorted[i] = window[i];
     for (uint32_t i = 1; i < count; ++i) {
         double v = sorted[i];
@@ -107,10 +128,29 @@ static double compute_p90(const double *window, uint32_t count) {
         }
         sorted[j] = v;
     }
-    uint32_t rank = (uint32_t)ceil(0.9 * (double)count);
-    if (rank == 0) rank = 1;
-    if (rank > count) rank = count;
-    return sorted[rank - 1];
+}
+
+static double compute_p90(const double *window, uint32_t count) {
+    if (count == 0) return 0.0;
+    if (count > REFLEX_WINDOW) count = REFLEX_WINDOW;
+    double sorted[REFLEX_WINDOW];
+    sort_window(window, count, sorted);
+    return compute_percentile_sorted(sorted, count, 0.9);
+}
+
+// Recompute rolling latency percentiles after pushing a new sample.
+static void latency_window_push(MetalReflexContext *ctx, double value) {
+    ctx->latency_window[ctx->latency_window_pos] = value;
+    ctx->latency_window_pos = (ctx->latency_window_pos + 1) % REFLEX_LATENCY_WINDOW;
+    if (ctx->latency_window_count < REFLEX_LATENCY_WINDOW) {
+        ctx->latency_window_count += 1;
+    }
+    double sorted[REFLEX_LATENCY_WINDOW];
+    sort_window(ctx->latency_window, ctx->latency_window_count, sorted);
+    ctx->p50_latency_ms = compute_percentile_sorted(sorted, ctx->latency_window_count, 0.50);
+    ctx->p95_latency_ms = compute_percentile_sorted(sorted, ctx->latency_window_count, 0.95);
+    ctx->p99_latency_ms = compute_percentile_sorted(sorted, ctx->latency_window_count, 0.99);
+    ctx->min_latency_ms = sorted[0];
 }
 
 static double window_push(
@@ -204,6 +244,7 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
         if (!isfinite(ctx->config.target_fps) || ctx->config.target_fps < 0.0) {
             ctx->config.target_fps = 0.0;
         }
+        ctx->mode = METAL_REFLEX_MODE_ON;
         pthread_mutex_init(&ctx->lock, NULL);
         return ctx;
     }
@@ -233,8 +274,14 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
     double period_ms = 0.0;
     uint64_t last_sub = 0;
     uint64_t last_frame = 0;
+    uint64_t predicted_gpu_end_ns = 0;
 
     pthread_mutex_lock(&ctx->lock);
+    if (ctx->mode == METAL_REFLEX_MODE_OFF) {
+        ctx->last_sleep_ms = 0.0;
+        pthread_mutex_unlock(&ctx->lock);
+        return;
+    }
     if (ctx->next_signal >= ctx->config.max_frames_in_flight) {
         wait_val = ctx->next_signal - ctx->config.max_frames_in_flight + 1;
     }
@@ -244,31 +291,35 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
     cpu_ms = fmax(ctx->ema_cpu_sim_ms, ctx->p90_cpu_sim_ms);
     last_sub = ctx->last_submit_ns;
     last_frame = ctx->last_frame_start_ns;
+    predicted_gpu_end_ns = ctx->predicted_gpu_end_ns;
     margin = ctx->config.safety_margin_ms;
+    if (ctx->mode == METAL_REFLEX_MODE_ON_PLUS_BOOST) {
+        // Start tighter than ON (45%) and dynamically shrink toward 10% of the
+        // configured margin during rapid input/frame bursts.
+        double boost = ctx->boost_level;
+        if (boost < 0.0) boost = 0.0;
+        if (boost > 1.0) boost = 1.0;
+        margin *= (0.45 - 0.35 * boost);
+        if (margin < 0.02) margin = 0.02;
+    }
     if (ctx->config.target_fps > 0.0) {
         period_ms = 1000.0 / ctx->config.target_fps;
     }
     pthread_mutex_unlock(&ctx->lock);
 
-    // Step 1: Hard cap in-flight frames via MTLSharedEvent
-    if (wait_val > 0) {
-        while (ctx->gpu_event.signaledValue < wait_val) {
-            sleep_ms_precise(0.15);
-        }
-    }
-
-    // Step 2: Adaptive late-latch sleep so CPU starts just in time before GPU finishes
+    // Unified late-latch sleep: compute the adaptive wake deadline first, then
+    // sleep so GPU execution overlaps CPU sleep; the hard in-flight cap is
+    // enforced after waking so total wait = max(sleep_deadline, gpu_event_done).
     uint64_t t_now = now_ns();
-    if (gpu_ms > cpu_ms + margin && last_sub > 0) {
-        double elapsed_ms = (double)(t_now - last_sub) / 1e6;
-        double remaining_gpu = gpu_ms - elapsed_ms;
+    if (gpu_ms > cpu_ms + margin && last_sub > 0 && predicted_gpu_end_ns > 0) {
+        double remaining_gpu = (double)((int64_t)(predicted_gpu_end_ns - t_now)) / 1e6;
         sleep_target_ms = remaining_gpu - cpu_ms - margin;
         if (!(sleep_target_ms > 0.0 && sleep_target_ms < 50.0)) {
             sleep_target_ms = 0.0;
         }
     }
 
-    // Step 3: Optional target_fps frame pacing, unified in the same sleep.
+    // Optional target_fps frame pacing, unified in the same sleep.
     if (period_ms > 0.0 && last_frame > 0) {
         uint64_t deadline = last_frame + (uint64_t)(period_ms * 1e6);
         double pace_sleep_ms = ((double)(int64_t)(deadline - t_now)) / 1e6;
@@ -282,8 +333,35 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
         sleep_ms_precise(sleep_target_ms);
     }
 
+    // Hard cap in-flight frames via MTLSharedEvent.
+    if (wait_val > 0) {
+        while (ctx->gpu_event.signaledValue < wait_val) {
+            sleep_ms_precise(0.05);
+        }
+    }
+
     uint64_t frame_start = now_ns();
     pthread_mutex_lock(&ctx->lock);
+    if (ctx->last_frame_start_ns > 0 && frame_start > ctx->last_frame_start_ns) {
+        double iv_ms = (double)(frame_start - ctx->last_frame_start_ns) / 1e6;
+        ctx->last_frame_interval_ns = frame_start - ctx->last_frame_start_ns;
+        if (ctx->ema_frame_interval_ms == 0.0) {
+            ctx->ema_frame_interval_ms = iv_ms;
+        } else {
+            ctx->ema_frame_interval_ms =
+                ctx->config.ema_alpha * iv_ms + (1.0 - ctx->config.ema_alpha) * ctx->ema_frame_interval_ms;
+        }
+        // Burst detection: frames arriving much faster than recent cadence
+        // (high-frequency input/frame bursts) tighten the boost margin.
+        bool rapid = (iv_ms < 8.0) ||
+                     (ctx->ema_frame_interval_ms > 0.0 && iv_ms < 0.65 * ctx->ema_frame_interval_ms);
+        if (rapid) {
+            ctx->boost_level = fmin(1.0, ctx->boost_level + 0.35);
+        } else {
+            ctx->boost_level *= 0.82;
+            if (ctx->boost_level < 0.001) ctx->boost_level = 0.0;
+        }
+    }
     ctx->last_sleep_ms = sleep_target_ms > 0.0 ? sleep_target_ms : 0.0;
     ctx->last_frame_start_ns = frame_start;
     ctx->frames_paced += 1;
@@ -294,6 +372,20 @@ void metal_reflex_mark_sim_start(MetalReflexContext *ctx) {
     if (!ctx) return;
     uint64_t t = now_ns();
     pthread_mutex_lock(&ctx->lock);
+    uint64_t prev = ctx->last_sim_start_ns;
+    if (prev > 0 && t > prev) {
+        double dt_ms = (double)(t - prev) / 1e6;
+        // Rapid input bursts (e.g. polling/sim starts at high frequency) keep
+        // the boost margin tightened; slow cadence lets it decay back.
+        bool rapid = (dt_ms < 8.0) ||
+                     (ctx->ema_frame_interval_ms > 0.0 && dt_ms < 0.65 * ctx->ema_frame_interval_ms);
+        if (rapid) {
+            ctx->boost_level = fmin(1.0, ctx->boost_level + 0.35);
+        } else {
+            ctx->boost_level *= 0.85;
+            if (ctx->boost_level < 0.001) ctx->boost_level = 0.0;
+        }
+    }
     ctx->last_sim_start_ns = t;
     ctx->pending_sim_start_ns = t;
     pthread_mutex_unlock(&ctx->lock);
@@ -328,6 +420,13 @@ void metal_reflex_attach_command_buffer(MetalReflexContext *ctx, void *mtl_comma
         uint64_t sig = ctx->next_signal;
         uint64_t sim_start = ctx->pending_sim_start_ns;
         ctx->last_submit_ns = submit_ns;
+        double dur_ms = ctx->ema_gpu_ms > 0.0 ? ctx->ema_gpu_ms : ctx->p90_gpu_ms;
+        uint64_t dur_ns = (dur_ms > 0.0 && dur_ms < 500.0)
+            ? (uint64_t)(dur_ms * 1e6) : 0;
+        uint64_t gpu_start_ns = (ctx->gpu_outstanding == 0 || ctx->predicted_gpu_end_ns < submit_ns)
+            ? submit_ns : ctx->predicted_gpu_end_ns;
+        ctx->predicted_gpu_end_ns = gpu_start_ns + dur_ns;
+        ctx->gpu_outstanding += 1;
         if (sim_start > 0 && submit_ns >= sim_start) {
             ctx->last_input_to_submit_ms = (double)(submit_ns - sim_start) / 1e6;
         }
@@ -352,7 +451,19 @@ void metal_reflex_attach_command_buffer(MetalReflexContext *ctx, void *mtl_comma
                 ctx->last_submit_to_gpu_done_ms = (double)(done_ns - submit_ns) / 1e6;
             }
             if (sim_start > 0 && done_ns >= sim_start) {
-                ctx->last_input_to_gpu_done_ms = (double)(done_ns - sim_start) / 1e6;
+                double lat_ms = (double)(done_ns - sim_start) / 1e6;
+                ctx->last_input_to_gpu_done_ms = lat_ms;
+                latency_window_push(ctx, lat_ms);
+            }
+            if (ctx->gpu_outstanding > 0) ctx->gpu_outstanding -= 1;
+            if (ctx->gpu_outstanding == 0) {
+                ctx->predicted_gpu_end_ns = done_ns;
+            } else {
+                double est_ms = ctx->ema_gpu_ms > 0.0 ? ctx->ema_gpu_ms : ctx->p90_gpu_ms;
+                if (est_ms > 0.0 && est_ms < 500.0) {
+                    ctx->predicted_gpu_end_ns =
+                        done_ns + (uint64_t)((double)ctx->gpu_outstanding * est_ms * 1e6);
+                }
             }
             pthread_mutex_unlock(&ctx->lock);
         }];
@@ -439,6 +550,93 @@ bool metal_reflex_encode_frame_warp(
         ctx, mtl_command_buffer, color_in, NULL, NULL, color_out, params);
 }
 
+void metal_reflex_set_mode(MetalReflexContext *ctx, MetalReflexMode mode) {
+    if (!ctx) return;
+    if (mode != METAL_REFLEX_MODE_OFF &&
+        mode != METAL_REFLEX_MODE_ON &&
+        mode != METAL_REFLEX_MODE_ON_PLUS_BOOST) {
+        mode = METAL_REFLEX_MODE_ON;
+    }
+    pthread_mutex_lock(&ctx->lock);
+    ctx->mode = mode;
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+MetalReflexMode metal_reflex_get_mode(const MetalReflexContext *ctx) {
+    if (!ctx) return METAL_REFLEX_MODE_ON;
+    MetalReflexContext *mctx = (MetalReflexContext *)ctx;
+    pthread_mutex_lock(&mctx->lock);
+    MetalReflexMode mode = mctx->mode;
+    pthread_mutex_unlock(&mctx->lock);
+    return mode;
+}
+
+bool metal_reflex_compute_mfg_residual_warp(
+    const MetalReflexMfgWarpInput *input,
+    MetalReflexWarpParams *out_params
+) {
+    if (!input || !out_params) return false;
+    if (input->width == 0 || input->height == 0) return false;
+    if (!isfinite(input->fov_y_rad) || !(input->fov_y_rad > 0.0f)) return false;
+    if (!isfinite(input->aspect) || !(input->aspect > 0.0f)) return false;
+    if (!isfinite(input->interpolation_t)) return false;
+    if (!isfinite(input->delta_yaw_rad) || !isfinite(input->delta_pitch_rad)) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!isfinite(input->delta_pos[i])) return false;
+    }
+    if (input->has_depth) {
+        if (!isfinite(input->near_plane) || !isfinite(input->far_plane) ||
+            !(input->near_plane > 0.0f) || !(input->far_plane > input->near_plane)) {
+            return false;
+        }
+    }
+
+    float t = input->interpolation_t;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+
+    float yaw_delta = input->delta_yaw_rad;
+    float pitch_delta = input->delta_pitch_rad;
+    if (isfinite(input->time_since_last_real_frame_s) &&
+        input->time_since_last_real_frame_s > 0.0f &&
+        isfinite(input->angular_vel_yaw_rad_s) &&
+        isfinite(input->angular_vel_pitch_rad_s) &&
+        (input->angular_vel_yaw_rad_s != 0.0f || input->angular_vel_pitch_rad_s != 0.0f)) {
+        yaw_delta = input->angular_vel_yaw_rad_s * input->time_since_last_real_frame_s;
+        pitch_delta = input->angular_vel_pitch_rad_s * input->time_since_last_real_frame_s;
+    }
+
+    // Generated frame already contains the camera motion up to factor t of the
+    // delta since the last real frame; the remaining (1 - t) is applied here.
+    const float remaining = 1.0f - t;
+    memset(out_params, 0, sizeof(*out_params));
+    out_params->width = input->width;
+    out_params->height = input->height;
+    out_params->delta_yaw_rad = yaw_delta * remaining;
+    out_params->delta_pitch_rad = pitch_delta * remaining;
+    out_params->fov_y_rad = input->fov_y_rad;
+    out_params->aspect = input->aspect;
+    out_params->delta_pos[0] = input->delta_pos[0] * remaining;
+    out_params->delta_pos[1] = input->delta_pos[1] * remaining;
+    out_params->delta_pos[2] = input->delta_pos[2] * remaining;
+    out_params->depth_reversed_z = input->depth_reversed_z;
+    out_params->near_plane = input->has_depth ? input->near_plane : 0.0f;
+    out_params->far_plane = input->has_depth ? input->far_plane : 0.0f;
+    return true;
+}
+
+void metal_reflex_reset_latency_stats(MetalReflexContext *ctx) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->lock);
+    ctx->latency_window_count = 0;
+    ctx->latency_window_pos = 0;
+    ctx->p50_latency_ms = 0.0;
+    ctx->p95_latency_ms = 0.0;
+    ctx->p99_latency_ms = 0.0;
+    ctx->min_latency_ms = 0.0;
+    pthread_mutex_unlock(&ctx->lock);
+}
+
 void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out_stats) {
     if (!ctx || !out_stats) return;
     MetalReflexContext *mctx = (MetalReflexContext *)ctx;
@@ -453,5 +651,9 @@ void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out
     out_stats->p90_gpu_ms = mctx->p90_gpu_ms;
     out_stats->last_input_to_submit_ms = mctx->last_input_to_submit_ms;
     out_stats->last_submit_to_gpu_done_ms = mctx->last_submit_to_gpu_done_ms;
+    out_stats->p50_latency_ms = mctx->p50_latency_ms;
+    out_stats->p95_latency_ms = mctx->p95_latency_ms;
+    out_stats->p99_latency_ms = mctx->p99_latency_ms;
+    out_stats->min_latency_ms = mctx->min_latency_ms;
     pthread_mutex_unlock(&mctx->lock);
 }

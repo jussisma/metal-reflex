@@ -12,6 +12,15 @@ typedef struct MetalReflexContext MetalReflexContext;
 
 // Number of samples in the rolling percentile estimator (p90).
 #define METAL_REFLEX_ROLLING_WINDOW 32
+// Number of samples in the rolling input-to-photon latency percentile window.
+#define METAL_REFLEX_LATENCY_WINDOW 128
+
+// v0.3 Reflex 1 operating modes.
+typedef enum MetalReflexMode {
+    METAL_REFLEX_MODE_OFF = 0,            // No queue cap / no adaptive sleep (caller manages queue)
+    METAL_REFLEX_MODE_ON = 1,             // Default: 1-in-flight cap + adaptive sleep + margin
+    METAL_REFLEX_MODE_ON_PLUS_BOOST = 2   // ON + tighter dynamic safety margin during rapid input bursts
+} MetalReflexMode;
 
 typedef struct MetalReflexConfig {
     uint32_t max_frames_in_flight; // Recommended: 1 for lowest latency
@@ -49,7 +58,35 @@ typedef struct MetalReflexStats {
     double p90_gpu_ms;                 // 90th percentile GPU time over last 32 frames
     double last_input_to_submit_ms;    // Input/sim start -> command buffer submit
     double last_submit_to_gpu_done_ms; // Command buffer submit -> GPU completion
+
+    // --- v0.3 extensions: rolling input-to-photon latency percentiles (128-frame window) ---
+    double p50_latency_ms;
+    double p95_latency_ms;
+    double p99_latency_ms;
+    double min_latency_ms;
 } MetalReflexStats;
+
+// v0.3: Inputs for metal_reflex_compute_mfg_residual_warp().
+// An MFG-generated frame is interpolated by interpolation_t (0 = last real frame,
+// 1 = latest present time). The residual camera motion from the generated frame
+// to the latest present camera pose is (1 - t) * delta_since_last_real_frame.
+typedef struct MetalReflexMfgWarpInput {
+    uint32_t width;
+    uint32_t height;
+    float fov_y_rad;
+    float aspect;
+    float interpolation_t;          // Generated-frame interpolation factor in [0, 1]
+    float delta_yaw_rad;            // Latest camera yaw delta since the last real frame
+    float delta_pitch_rad;          // Latest camera pitch delta since the last real frame
+    float delta_pos[3];             // Latest camera translation delta since the last real frame
+    float angular_vel_yaw_rad_s;    // Optional: if time_since_last_real_frame_s > 0, overrides delta
+    float angular_vel_pitch_rad_s;  // Optional: latest angular velocity (rad/s)
+    float time_since_last_real_frame_s; // Seconds since last real frame (for angular velocity)
+    float near_plane;               // Used when has_depth == true
+    float far_plane;
+    bool depth_reversed_z;
+    bool has_depth;
+} MetalReflexMfgWarpInput;
 
 MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfig *config);
 void metal_reflex_destroy(MetalReflexContext *ctx);
@@ -94,6 +131,20 @@ bool metal_reflex_encode_frame_warp_ex(
     void *color_out, // id<MTLTexture>
     const MetalReflexWarpParams *params
 );
+
+// v0.3: Select Reflex 1 mode at runtime. New contexts default to METAL_REFLEX_MODE_ON.
+void metal_reflex_set_mode(MetalReflexContext *ctx, MetalReflexMode mode);
+MetalReflexMode metal_reflex_get_mode(const MetalReflexContext *ctx);
+
+// v0.3: Compute the exact late-latch warp parameters for an MFG-generated frame
+// right before present. Returns false on invalid input.
+bool metal_reflex_compute_mfg_residual_warp(
+    const MetalReflexMfgWarpInput *input,
+    MetalReflexWarpParams *out_params
+);
+
+// v0.3: Clear rolling latency percentile samples (keeps adaptive CPU/GPU estimates).
+void metal_reflex_reset_latency_stats(MetalReflexContext *ctx);
 
 void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out_stats);
 
