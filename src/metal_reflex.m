@@ -176,6 +176,8 @@ struct MetalReflexContext {
     double lead_pitch_rad;
     double smooth_warp_yaw_rad;
     double smooth_warp_pitch_rad;
+    double rel_vel_x;
+    double rel_vel_y;
     double obs_rem_yaw_rad;
     double obs_rem_pitch_rad;
     double last_obs_yaw_rad;
@@ -1441,11 +1443,20 @@ bool metal_reflex_compute_lead_warp(
     }
     ctx->last_lead_eval_s = now_s;
 
-    // Consume incremental live mouse delta since previous sub-frame evaluation.
+    // Consume incremental live mouse delta and smooth velocity with a 12 ms EMA
+    // to eliminate 125 Hz USB HID packet beat-frequency jitter against 120 Hz subframes,
+    // snapping cleanly to zero once mouse movement has been idle for >20 ms.
     const double dm_x = ctx->rel_accum_x - ctx->rel_last_consumed_x;
     const double dm_y = ctx->rel_accum_y - ctx->rel_last_consumed_y;
     ctx->rel_last_consumed_x = ctx->rel_accum_x;
     ctx->rel_last_consumed_y = ctx->rel_accum_y;
+    const double v_alpha = 1.0 - exp(-dt_s / 0.012);
+    ctx->rel_vel_x += v_alpha * ((dm_x / dt_s) - ctx->rel_vel_x);
+    ctx->rel_vel_y += v_alpha * ((dm_y / dt_s) - ctx->rel_vel_y);
+    if (fabs(dm_x) < 1e-6 && (now_s - ctx->rel_last_move_s) > 0.020) ctx->rel_vel_x = 0.0;
+    if (fabs(dm_y) < 1e-6 && (now_s - ctx->rel_last_move_s) > 0.020) ctx->rel_vel_y = 0.0;
+    if (fabs(ctx->rel_vel_x) < 2.0 && fabs(dm_x) < 1e-6) ctx->rel_vel_x = 0.0;
+    if (fabs(ctx->rel_vel_y) < 2.0 && fabs(dm_y) < 1e-6) ctx->rel_vel_y = 0.0;
 
     double imp_yaw = 0.0;
     double imp_pitch = 0.0;
@@ -1453,8 +1464,8 @@ bool metal_reflex_compute_lead_warp(
         const double conf_m = (ctx->mouse_calib_samples >= 8u)
             ? 1.0
             : ((double)ctx->mouse_calib_samples / 8.0);
-        imp_yaw += dm_x * ctx->mouse_rad_per_count_x * conf_m;
-        imp_pitch += dm_y * ctx->mouse_rad_per_count_y * conf_m;
+        imp_yaw += (ctx->rel_vel_x * dt_s) * ctx->mouse_rad_per_count_x * conf_m;
+        imp_pitch += (ctx->rel_vel_y * dt_s) * ctx->mouse_rad_per_count_y * conf_m;
     }
 
     // Also include live gamepad stick velocity if calibrated and active.
@@ -1482,9 +1493,9 @@ bool metal_reflex_compute_lead_warp(
     const double target_yaw = max_warp * tanh(ctx->lead_yaw_rad / max_warp);
     const double target_pitch = max_warp * tanh(ctx->lead_pitch_rad / max_warp);
 
-    // 10 ms output filter + slew-rate guard suppresses spiky raw mouse HID packet
-    // jitter so the warped camera never vibrates between uneven host mouse polls.
-    const double w_alpha = 1.0 - exp(-dt_s / 0.010);
+    // Light 4 ms output polish paired with the 12 ms velocity EMA keeps onset <= 16.7 ms
+    // while suppressing 125 Hz USB mouse beat-frequency jitter cleanly.
+    const double w_alpha = 1.0 - exp(-dt_s / 0.004);
     ctx->smooth_warp_yaw_rad += w_alpha * (target_yaw - ctx->smooth_warp_yaw_rad);
     ctx->smooth_warp_pitch_rad += w_alpha * (target_pitch - ctx->smooth_warp_pitch_rad);
     if (fabs(ctx->smooth_warp_yaw_rad) < 1e-5 && fabs(target_yaw) < 1e-5) ctx->smooth_warp_yaw_rad = 0.0;
