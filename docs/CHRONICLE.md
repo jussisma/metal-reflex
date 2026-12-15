@@ -164,3 +164,28 @@ Repository dates are commit timestamps (`+0100`); all four milestones landed on 
 - The x4 cadence path adds 3 lightweight compute dispatches per real frame (at `t = 0.25/0.50/0.75`); each residual warp remains far cheaper than a 120 Hz present slot (8.33 ms) and preserves HUD bit-exactness on every generated frame.
 - Across versions, rotational PSNR (57.21 dB) and depth+UI world PSNR (56.72 dB) are stable; the v0.3/v0.4 work added foreground protection and MFG residual correction without regressing the core warp.
 - Bench numbers shift by a few ms between runs with GPU clock/calibration state, but the mode ordering is consistent: `OFF(3q)` adds 1–2 full frame periods of latency; `ON` collapses input-to-photon to roughly one frame; `ON_PLUS_BOOST` trims a little more from the tail during rapid bursts.
+
+---
+
+## v0.4 Field Telemetry — Hardware `presentedTime` Probe & Fixed-Gain Warp Lesson
+
+**Date:** 2026-12-15
+
+### Hardware Input-to-Photon Measurement (Live 30→120 FPS x4 Session on M4 Max)
+
+An experimental hardware probe measured wall-clock delta from raw USB gamepad stick onset (`|rx| > 0.25`, `CACurrentMediaTime()`) directly to Apple Metal's physical display timestamp (`MTLDrawable.presentedTime` via `addPresentedHandler:`):
+
+| Path | Sampled hardware input-to-photon (ms) | Median |
+|---|---:|---:|
+| First real frame (`first_real_presented`) | 47.8, 50.7, 63.5, 65.9, 73.5, 76.7, 79.3, 80.9 | **~65 ms** |
+| First intermediate frame with Reflex 2 Warp (`warp=1`) | 28.0, 31.9, 35.1, 35.7, 36.8, 37.6, 38.1, 39.3 | **~35.6 ms** |
+
+### Key Engineering Finding (Root Cause of Camera Jitter with Fixed-Gain Warp)
+
+1. Reflex 2 Warp physically cut ~30 ms off live input-to-photon latency (`~65 ms → ~35.6 ms`, nearly down to a single 30 FPS real frame while outputting 120 FPS).
+2. However, driving the warp with a **hardcoded angular gain** (`rx * 0.018 rad`) while warping only intermediate frames (`t = 0.25/0.50/0.75`) and not the real frame (`t = 1.0`) caused visible camera micro-shaking ("earthquake") whenever the hardcoded gain diverged from the game's actual sensitivity/acceleration curve.
+3. Disabling the fixed-gain warp immediately eliminated the shake, proving that production Reflex 2 requires:
+   - **Online angular-gain auto-calibration** learned directly from the real frame's background motion vectors vs stick/mouse input, and
+   - **Continuous late-latch warp across both intermediate AND real frames** so the camera angle advances monotonically with zero step discontinuities, plus
+   - **Tighter Reflex 1 queue elimination** (true 1-slot presentation pipeline, sleeping right before input sampling).
+   These form the specification for **v0.5**.
