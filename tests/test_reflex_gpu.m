@@ -1570,6 +1570,217 @@ int main(void) {
             metal_reflex_destroy(cal_ctx);
         }
 
+        // --- Test 11 (v0.6): Zero-Stretched-Border Overscan + Mirrored-Blur OOB Fallback ---
+        {
+            const float yaw_v6 = 2.2f * (float)M_PI / 180.0f;
+            const float pitch_v6 = -0.8f * (float)M_PI / 180.0f;
+            const float aspect_v6 = (float)W / (float)H;
+            render_panorama(old_cpu, W, H, 0.0f, 0.0f, fov_y);
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:old_cpu bytesPerRow:W * 4];
+
+            // 11a. Required overscan solver for perspective-rotated 16:9 corners at 2.2 deg yaw + 0.8 deg pitch
+            // shifts by ~(1 + tan_x^2)*yaw / tan_x (~7.8%), so exact zoom sits around ~1.08x.
+            float req_z = metal_reflex_compute_required_overscan(yaw_v6, pitch_v6, fov_y, aspect_v6, 1.12f);
+            if (!(req_z > 1.04f && req_z < 1.11f)) {
+                fprintf(stderr, "FAIL: required overscan out of expected range (%.5f)\n", req_z);
+                return 14;
+            }
+
+            // 11b. GPU warp with auto_overscan=true: verify left/right edge columns are NOT constant horizontal streaks!
+            MetalReflexWarpParams owp = {
+                .width = W, .height = H,
+                .delta_yaw_rad = yaw_v6,
+                .delta_pitch_rad = pitch_v6,
+                .fov_y_rad = fov_y,
+                .aspect = aspect_v6,
+                .auto_overscan = true,
+                .max_overscan_zoom = 1.12f,
+            };
+            id<MTLCommandBuffer> ocb = [queue commandBuffer];
+            if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)ocb,
+                    (__bridge void *)tex_in, (__bridge void *)tex_out, &owp)) {
+                fprintf(stderr, "FAIL: overscan warp encode failed\n");
+                return 14;
+            }
+            [ocb commit];
+            [ocb waitUntilCompleted];
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+
+            double src_hgrad = 0.0;
+            size_t edge_cnt = 0;
+            for (uint32_t y = 32; y < H - 32; y += 2) {
+                for (uint32_t x = W - 26; x < W - 2; ++x) {
+                    size_t i0 = ((size_t)y * W + x) * 4;
+                    size_t i1 = ((size_t)y * W + (x + 1)) * 4;
+                    double d = fabs((double)old_cpu[i1] - (double)old_cpu[i0]) +
+                               fabs((double)old_cpu[i1 + 1] - (double)old_cpu[i0 + 1]) +
+                               fabs((double)old_cpu[i1 + 2] - (double)old_cpu[i0 + 2]);
+                    src_hgrad += d / 3.0;
+                    edge_cnt++;
+                }
+            }
+            src_hgrad /= (double)edge_cnt;
+
+            // Measure horizontal pixel-to-pixel energy across the 24-pixel right edge strip (exposed by +yaw).
+            // A 1-pixel stretched column has ~0.00 horizontal gradient; valid overscan content matches source texture energy.
+            double edge_hgrad_overscan = 0.0;
+            for (uint32_t y = 32; y < H - 32; y += 2) {
+                for (uint32_t x = W - 26; x < W - 2; ++x) {
+                    size_t i0 = ((size_t)y * W + x) * 4;
+                    size_t i1 = ((size_t)y * W + (x + 1)) * 4;
+                    double d = fabs((double)out_cpu[i1] - (double)out_cpu[i0]) +
+                               fabs((double)out_cpu[i1 + 1] - (double)out_cpu[i0 + 1]) +
+                               fabs((double)out_cpu[i1 + 2] - (double)out_cpu[i0 + 2]);
+                    edge_hgrad_overscan += d / 3.0;
+                }
+            }
+            edge_hgrad_overscan /= (double)edge_cnt;
+
+            // 11c. GPU warp with auto_overscan=false (fallback mirrored-repeat + directional blur):
+            // verify the exposed right strip STILL has real horizontal texture variation (no 1-pixel flat streak).
+            owp.auto_overscan = false;
+            owp.overscan_zoom = 1.0f;
+            id<MTLCommandBuffer> mcb = [queue commandBuffer];
+            if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)mcb,
+                    (__bridge void *)tex_in, (__bridge void *)tex_out, &owp)) {
+                fprintf(stderr, "FAIL: mirrored-blur OOB warp encode failed\n");
+                return 14;
+            }
+            [mcb commit];
+            [mcb waitUntilCompleted];
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            double edge_hgrad_mirror = 0.0;
+            for (uint32_t y = 32; y < H - 32; y += 2) {
+                for (uint32_t x = W - 26; x < W - 2; ++x) {
+                    size_t i0 = ((size_t)y * W + x) * 4;
+                    size_t i1 = ((size_t)y * W + (x + 1)) * 4;
+                    double d = fabs((double)out_cpu[i1] - (double)out_cpu[i0]) +
+                               fabs((double)out_cpu[i1 + 1] - (double)out_cpu[i0 + 1]) +
+                               fabs((double)out_cpu[i1 + 2] - (double)out_cpu[i0 + 2]);
+                    edge_hgrad_mirror += d / 3.0;
+                }
+            }
+            edge_hgrad_mirror /= (double)edge_cnt;
+
+            printf("  [v0.6 Overscan + Mirrored-Blur Edge Guard @ 2.2 deg] req_zoom=%.4fx | src_hgrad=%.3f | overscan_hgrad=%.3f | mirrored_hgrad=%.3f\n",
+                   req_z, src_hgrad, edge_hgrad_overscan, edge_hgrad_mirror);
+            if (!(edge_hgrad_overscan > 0.5 * src_hgrad) || !(edge_hgrad_mirror > 0.5 * src_hgrad)) {
+                fprintf(stderr, "FAIL: edge strip appears flat/stretched (src=%.3f overscan=%.3f mirror=%.3f)\n",
+                        src_hgrad, edge_hgrad_overscan, edge_hgrad_mirror);
+                return 14;
+            }
+        }
+
+        // --- Test 12 (v0.6): Complementary Lead-Buffer Continuity Under 2-Frame Game Lag ---
+        {
+            MetalReflexConfig lcfg = {
+                .max_frames_in_flight = 1,
+                .safety_margin_ms = 0.75,
+                .ema_alpha = 0.25,
+                .enable_frame_warp = false,
+            };
+            MetalReflexContext *lctx = metal_reflex_create((__bridge void *)device, &lcfg);
+            if (!lctx) {
+                fprintf(stderr, "FAIL: lead-buffer context create failed\n");
+                return 15;
+            }
+            const double true_rad_per_px = 0.00055;
+            const double frame_dt = 1.0 / 30.0;
+            double sim_t = 0.0;
+
+            // Phase 1: Calibrate over 24 steady right-turn frames with 2-frame game pipeline lag.
+            double m_hist[32] = {0};
+            for (int f = 0; f < 26; ++f) {
+                double dm = 45.0;
+                m_hist[f] = dm;
+                metal_reflex_record_relative_delta(lctx, dm, 0.0, sim_t);
+                double obs_yaw = (f >= 2) ? (m_hist[f - 2] * true_rad_per_px) : 0.0;
+                metal_reflex_on_real_frame_observed(lctx, (float)obs_yaw, 0.0f, frame_dt);
+                sim_t += frame_dt;
+            }
+            MetalReflexStats lst;
+            metal_reflex_get_stats(lctx, &lst);
+            double rel_err = fabs((double)lst.mouse_rad_per_count_x - true_rad_per_px) / true_rad_per_px;
+            if (!lst.mouse_calib_locked || lst.mouse_calib_samples < 16u || rel_err > 0.05) {
+                fprintf(stderr, "FAIL: delay-aligned mouse calibration failed (locked=%d n=%u gain=%.6f err=%.2f%%)\n",
+                        lst.mouse_calib_locked, lst.mouse_calib_samples, lst.mouse_rad_per_count_x, rel_err * 100.0);
+                metal_reflex_destroy(lctx);
+                return 15;
+            }
+
+            // Let lead buffer settle to rest before onset test.
+            for (int s = 0; s < 40; ++s) {
+                MetalReflexWarpParams wp;
+                metal_reflex_on_real_frame_observed(lctx, 0.0f, 0.0f, frame_dt);
+                for (int k = 0; k < 4; ++k) {
+                    sim_t += frame_dt * 0.25;
+                    metal_reflex_compute_lead_warp(lctx, 4, sim_t, W, H, fov_y, (float)W / (float)H, &wp);
+                }
+            }
+
+            // Phase 2: 2-frame lagged start -> steady -> stop -> reverse across 16 real frames (64 subframes @ 120 FPS).
+            const double mouse_v[16] = { 0, 0, 40, 80, 100, 100, 100, 60, 0, 0, 0, -90, -90, 0, 0, 0 };
+            double theta_real[16] = {0};
+            for (int f = 1; f < 16; ++f) {
+                double dm_src = (f >= 2) ? mouse_v[f - 2] : 0.0;
+                double sgn = dm_src >= 0.0 ? 1.0 : -1.0;
+                double dth = fabs(dm_src) > 0.0 ? (sgn * 0.00060 * pow(fabs(dm_src), 0.90)) : 0.0;
+                theta_real[f] = theta_real[f - 1] + dth;
+            }
+
+            double prev_disp = 0.0;
+            double max_back_deg = 0.0;
+            double first_resp_ms = -1.0;
+            float max_zoom_seen = 1.0f;
+            float final_warp_deg = 0.0f;
+            for (int f = 1; f < 16; ++f) {
+                double obs_curr = theta_real[f] - theta_real[f - 1];
+                double obs_avail = (f >= 2) ? (theta_real[f - 1] - theta_real[f - 2]) : 0.0;
+                metal_reflex_on_real_frame_observed(lctx, (float)obs_avail, 0.0f, frame_dt);
+                for (int k = 0; k < 4; ++k) {
+                    const double t_frac = 0.25 * (double)(k + 1);
+                    sim_t += frame_dt * 0.25;
+                    const double dm_step = (f + 1 < 16) ? (0.25 * mouse_v[f + 1]) : 0.0;
+                    if (dm_step != 0.0) {
+                        metal_reflex_record_relative_delta(lctx, dm_step, 0.0, sim_t);
+                    }
+                    MetalReflexWarpParams wp;
+                    if (!metal_reflex_compute_lead_warp(lctx, 4, sim_t, W, H, fov_y, (float)W / (float)H, &wp)) {
+                        fprintf(stderr, "FAIL: compute_lead_warp returned false\n");
+                        metal_reflex_destroy(lctx);
+                        return 15;
+                    }
+                    if (wp.overscan_zoom > max_zoom_seen) max_zoom_seen = wp.overscan_zoom;
+                    final_warp_deg = fabsf(wp.delta_yaw_rad) * 180.0f / (float)M_PI;
+                    double baked = theta_real[f - 1] + t_frac * obs_curr;
+                    double disp = baked + (double)wp.delta_yaw_rad;
+                    double step = disp - prev_disp;
+                    if (f >= 2 && f <= 7 && step < -1e-4) {
+                        double bd = fabs(step) * 180.0 / M_PI;
+                        if (bd > max_back_deg) max_back_deg = bd;
+                    }
+                    if (f >= 11 && f <= 13 && step > 1e-4) {
+                        double bd = fabs(step) * 180.0 / M_PI;
+                        if (bd > max_back_deg) max_back_deg = bd;
+                    }
+                    if (first_resp_ms < 0.0 && f >= 1 && (f > 1 || k >= 0) && disp > 0.005) {
+                        // Frame f=1 subframes read mouse_v[2]=40 (the onset!).
+                        first_resp_ms = ((double)(f - 1) + t_frac) * frame_dt * 1000.0;
+                    }
+                    prev_disp = disp;
+                }
+            }
+            printf("  [v0.6 Lead-Buffer Zero-Jitter Control Law] calib_err=%.2f%% locked=%d | max_backward_jump=%.4f deg | onset=%.1f ms | max_overscan=%.4fx | rest_warp=%.4f deg\n",
+                   rel_err * 100.0, lst.mouse_calib_locked, max_back_deg, first_resp_ms, max_zoom_seen, final_warp_deg);
+            if (!(max_back_deg < 0.12) || !(first_resp_ms > 0.0 && first_resp_ms <= 20.0) || !(final_warp_deg < 0.08f)) {
+                fprintf(stderr, "FAIL: lead-buffer continuity/latency check failed (back=%.4f deg onset=%.1f ms rest=%.4f deg)\n",
+                        max_back_deg, first_resp_ms, final_warp_deg);
+                metal_reflex_destroy(lctx);
+                return 15;
+            }
+            metal_reflex_destroy(lctx);
+        }
+
         metal_reflex_destroy(ctx);
         free(old_cpu);
         free(gt_cpu);

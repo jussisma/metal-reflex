@@ -32,7 +32,7 @@ typedef struct ReflexWarpUniforms {
     uint32_t depth_reversed_z;
     uint32_t has_depth;
     uint32_t has_ui;
-    uint32_t pad0;
+    float inv_zoom;
     uint32_t pad1;
 } ReflexWarpUniforms;
 
@@ -154,6 +154,34 @@ struct MetalReflexContext {
     ReflexInputSample input_ring[REFLEX_INPUT_RING];
     uint32_t input_ring_head;
     uint32_t input_ring_count;
+
+    // v0.6: relative-delta (mouse) ingestion, delay-aligned sign-locked calibrator,
+    // complementary zero-jitter lead buffer and smoothed overscan envelope.
+    double rel_accum_x;
+    double rel_accum_y;
+    double rel_last_consumed_x;
+    double rel_last_consumed_y;
+    double rel_last_move_s;
+    double rel_hist_x[4];
+    double rel_hist_y[4];
+    uint32_t rel_hist_idx;
+    double mouse_rad_per_count_x;
+    double mouse_rad_per_count_y;
+    uint32_t mouse_calib_samples;
+    bool mouse_calib_locked;
+    int32_t mouse_sign_votes_x;
+    int32_t mouse_sign_votes_y;
+
+    double lead_yaw_rad;
+    double lead_pitch_rad;
+    double obs_rem_yaw_rad;
+    double obs_rem_pitch_rad;
+    double last_obs_yaw_rad;
+    double last_obs_pitch_rad;
+    double last_lead_eval_s;
+
+    double smooth_overscan_zoom;
+    double overscan_hold_until_s;
 };
 
 static uint64_t now_ns(void) {
@@ -624,6 +652,20 @@ bool metal_reflex_encode_frame_warp_ex(
         u.depth_reversed_z = params->depth_reversed_z ? 1u : 0u;
         u.has_depth = use_depth ? 1u : 0u;
         u.has_ui = use_ui ? 1u : 0u;
+        float eff_zoom = (isfinite(params->overscan_zoom) && params->overscan_zoom > 1.0f)
+            ? params->overscan_zoom
+            : 1.0f;
+        if (params->auto_overscan) {
+            float cap = (isfinite(params->max_overscan_zoom) && params->max_overscan_zoom > 1.0f)
+                ? params->max_overscan_zoom
+                : 1.08f;
+            float req = metal_reflex_compute_required_overscan(
+                params->delta_yaw_rad, params->delta_pitch_rad,
+                params->fov_y_rad, aspect, cap);
+            if (req > eff_zoom) eff_zoom = req;
+        }
+        if (eff_zoom > 1.25f) eff_zoom = 1.25f;
+        u.inv_zoom = 1.0f / eff_zoom;
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx->pso_warp];
@@ -1131,6 +1173,344 @@ bool metal_reflex_compute_continuous_warp(
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v0.6: Exact corner overscan solver + zero-jitter complementary lead buffer.
+// ---------------------------------------------------------------------------
+static bool overscan_corners_inside(
+    float inv_zoom,
+    float delta_yaw_rad,
+    float delta_pitch_rad,
+    float tan_x,
+    float tan_y
+) {
+    const float cp = cosf(delta_pitch_rad);
+    const float sp = sinf(delta_pitch_rad);
+    const float cy = cosf(delta_yaw_rad);
+    const float sy = sinf(delta_yaw_rad);
+    const float signs[2] = { -1.0f, 1.0f };
+    for (int iy = 0; iy < 2; ++iy) {
+        for (int ix = 0; ix < 2; ++ix) {
+            const float rx = signs[ix] * inv_zoom * tan_x;
+            const float ry = signs[iy] * inv_zoom * tan_y;
+            const float rz = 1.0f;
+            const float rpx = rx;
+            const float rpy = cp * ry - sp * rz;
+            const float rpz = sp * ry + cp * rz;
+            const float dx = cy * rpx + sy * rpz;
+            const float dy = rpy;
+            const float dz = -sy * rpx + cy * rpz;
+            if (dz <= 1e-4f) return false;
+            const float ox = fabsf(dx / dz);
+            const float oy = fabsf(dy / dz);
+            // Tiny 0.15% safety pad prevents half-texel bilinear bleed at the edge.
+            if (ox > tan_x * 0.9985f || oy > tan_y * 0.9985f) return false;
+        }
+    }
+    return true;
+}
+
+float metal_reflex_compute_required_overscan(
+    float delta_yaw_rad,
+    float delta_pitch_rad,
+    float fov_y_rad,
+    float aspect,
+    float max_zoom
+) {
+    if (!isfinite(delta_yaw_rad) || !isfinite(delta_pitch_rad) ||
+        !isfinite(fov_y_rad) || !(fov_y_rad > 0.0f) ||
+        !isfinite(aspect) || !(aspect > 0.0f)) {
+        return 1.0f;
+    }
+    if (fabsf(delta_yaw_rad) < 1e-5f && fabsf(delta_pitch_rad) < 1e-5f) {
+        return 1.0f;
+    }
+    if (!isfinite(max_zoom) || max_zoom <= 1.0f) max_zoom = 1.08f;
+    if (max_zoom > 1.25f) max_zoom = 1.25f;
+
+    const float tan_y = tanf(fov_y_rad * 0.5f);
+    const float tan_x = tan_y * aspect;
+    if (overscan_corners_inside(1.0f, delta_yaw_rad, delta_pitch_rad, tan_x, tan_y)) {
+        return 1.0f;
+    }
+    float lo = 1.0f / max_zoom;
+    float hi = 1.0f;
+    if (!overscan_corners_inside(lo, delta_yaw_rad, delta_pitch_rad, tan_x, tan_y)) {
+        return max_zoom;
+    }
+    for (int iter = 0; iter < 14; ++iter) {
+        float mid = 0.5f * (lo + hi);
+        if (overscan_corners_inside(mid, delta_yaw_rad, delta_pitch_rad, tan_x, tan_y)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    float zoom = 1.0f / lo;
+    if (zoom < 1.0f) zoom = 1.0f;
+    if (zoom > max_zoom) zoom = max_zoom;
+    return zoom;
+}
+
+void metal_reflex_record_relative_delta(
+    MetalReflexContext *ctx,
+    double dx,
+    double dy,
+    double now_s
+) {
+    if (!ctx || !isfinite(dx) || !isfinite(dy)) return;
+    pthread_mutex_lock(&ctx->lock);
+    ctx->rel_accum_x += dx;
+    ctx->rel_accum_y += dy;
+    if (isfinite(now_s) && (dx != 0.0 || dy != 0.0)) {
+        ctx->rel_last_move_s = now_s;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+void metal_reflex_on_real_frame_observed(
+    MetalReflexContext *ctx,
+    float observed_yaw_rad,
+    float observed_pitch_rad,
+    double frame_dt_s
+) {
+    (void)frame_dt_s;
+    if (!ctx || !isfinite(observed_yaw_rad) || !isfinite(observed_pitch_rad)) return;
+
+    pthread_mutex_lock(&ctx->lock);
+    const double cur_mx = ctx->rel_accum_x;
+    const double cur_my = ctx->rel_accum_y;
+
+    const uint32_t i_now = ctx->rel_hist_idx & 3u;
+    const uint32_t i_m1  = (ctx->rel_hist_idx - 1u) & 3u;
+    const uint32_t i_m2  = (ctx->rel_hist_idx - 2u) & 3u;
+    const uint32_t i_m3  = (ctx->rel_hist_idx - 3u) & 3u;
+
+    const double dmx1 = cur_mx - ctx->rel_hist_x[i_m1];
+    const double dmx2 = ctx->rel_hist_x[i_m1] - ctx->rel_hist_x[i_m2];
+    const double dmx3 = ctx->rel_hist_x[i_m2] - ctx->rel_hist_x[i_m3];
+    const double dmy2 = ctx->rel_hist_y[i_m1] - ctx->rel_hist_y[i_m2];
+    const double dmy3 = ctx->rel_hist_y[i_m2] - ctx->rel_hist_y[i_m3];
+
+    ctx->rel_hist_x[i_now] = cur_mx;
+    ctx->rel_hist_y[i_now] = cur_my;
+    ctx->rel_hist_idx += 1u;
+
+    // Delay-aligned (2-frame lag) steady-direction mouse gain calibration.
+    // Locks after 16 coherent samples so sign/gain never oscillates.
+    if (ctx->rel_hist_idx >= 4u && !ctx->mouse_calib_locked) {
+        if (fabs(dmx2) > 8.0 && (dmx1 * dmx2 > 0.0) && (dmx2 * dmx3 > 0.0) &&
+            fabs((double)observed_yaw_rad) > 0.004 && fabs((double)observed_yaw_rad) < 0.25) {
+            const double rpx = (double)observed_yaw_rad / dmx2;
+            if (fabs(rpx) > 0.00015 && fabs(rpx) < 0.006) {
+                ctx->mouse_sign_votes_x += (rpx > 0.0) ? 1 : -1;
+                const bool sign_ok = (ctx->mouse_calib_samples < 3u) ||
+                    ((rpx > 0.0) == (ctx->mouse_sign_votes_x > 0));
+                if (sign_ok) {
+                    const double alpha = (ctx->mouse_calib_samples < 6u) ? 0.30 : 0.12;
+                    ctx->mouse_rad_per_count_x = (ctx->mouse_calib_samples == 0u)
+                        ? rpx
+                        : (1.0 - alpha) * ctx->mouse_rad_per_count_x + alpha * rpx;
+                    ctx->mouse_calib_samples += 1u;
+                    if (ctx->mouse_calib_samples >= 16u) {
+                        ctx->mouse_calib_locked = true;
+                    }
+                }
+            }
+        }
+        if (fabs(dmy2) > 8.0 && (dmy2 * dmy3 > 0.0) &&
+            fabs((double)observed_pitch_rad) > 0.004 && fabs((double)observed_pitch_rad) < 0.25) {
+            const double rpy = (double)observed_pitch_rad / dmy2;
+            if (fabs(rpy) > 0.00015 && fabs(rpy) < 0.006) {
+                ctx->mouse_sign_votes_y += (rpy > 0.0) ? 1 : -1;
+                if (ctx->mouse_rad_per_count_y == 0.0 ||
+                    ((rpy > 0.0) == (ctx->mouse_sign_votes_y > 0))) {
+                    ctx->mouse_rad_per_count_y = (ctx->mouse_rad_per_count_y == 0.0)
+                        ? rpy
+                        : 0.85 * ctx->mouse_rad_per_count_y + 0.15 * rpy;
+                }
+            }
+        }
+    }
+
+    // Arm per-subframe drain budget for this newly observed real frame.
+    // Ignore huge outliers (e.g. camera cuts > 0.35 rad/frame).
+    if (fabsf(observed_yaw_rad) < 0.35f) {
+        ctx->last_obs_yaw_rad = (double)observed_yaw_rad;
+        ctx->obs_rem_yaw_rad = (double)observed_yaw_rad;
+    } else {
+        ctx->last_obs_yaw_rad = 0.0;
+        ctx->obs_rem_yaw_rad = 0.0;
+    }
+    if (fabsf(observed_pitch_rad) < 0.35f) {
+        ctx->last_obs_pitch_rad = (double)observed_pitch_rad;
+        ctx->obs_rem_pitch_rad = (double)observed_pitch_rad;
+    } else {
+        ctx->last_obs_pitch_rad = 0.0;
+        ctx->obs_rem_pitch_rad = 0.0;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+static double lead_axis_step(
+    double lead,
+    double impulse,
+    double *obs_rem,
+    double last_obs,
+    double sub_div,
+    double dt_s,
+    double max_lead_state
+) {
+    // 1. Drain a fraction of the real frame's realized rotation matching this subframe.
+    double drain = last_obs / sub_div;
+    if (*obs_rem > 0.0) {
+        if (drain > *obs_rem) drain = *obs_rem;
+        if (drain < 0.0) drain = 0.0;
+        *obs_rem -= drain;
+    } else if (*obs_rem < 0.0) {
+        if (drain < *obs_rem) drain = *obs_rem;
+        if (drain > 0.0) drain = 0.0;
+        *obs_rem -= drain;
+    } else {
+        drain = 0.0;
+    }
+
+    const double prev_lead = lead;
+    if (fabs(impulse) < 1e-7) {
+        // When input is idle, realized camera motion may only drain existing lead
+        // toward zero — never create a phantom reverse warp from rest or flip sign.
+        if (prev_lead > 0.0 && drain > 0.0) {
+            lead = prev_lead - drain;
+            if (lead < 0.0) lead = 0.0;
+        } else if (prev_lead < 0.0 && drain < 0.0) {
+            lead = prev_lead - drain;
+            if (lead > 0.0) lead = 0.0;
+        }
+    } else {
+        lead = prev_lead + impulse - drain;
+    }
+
+    // Gentle exponential leak guarantees gain mismatch never drifts or winds up.
+    // Faster return to zero when input is idle; mild damping during active motion.
+    const double tau_s = (fabs(impulse) < 1e-7) ? 0.09 : 0.25;
+    if (dt_s > 0.0 && dt_s < 0.25) {
+        lead *= exp(-dt_s / tau_s);
+    }
+
+    if (lead > max_lead_state) lead = max_lead_state;
+    if (lead < -max_lead_state) lead = -max_lead_state;
+    if (fabs(lead) < 1e-6) lead = 0.0;
+    return lead;
+}
+
+bool metal_reflex_compute_lead_warp(
+    MetalReflexContext *ctx,
+    uint32_t sub_frames_per_real,
+    double now_s,
+    uint32_t width, uint32_t height,
+    float fov_y_rad, float aspect,
+    MetalReflexWarpParams *out_params
+) {
+    if (!ctx || !out_params) return false;
+    if (width == 0 || height == 0) return false;
+    if (!isfinite(fov_y_rad) || !(fov_y_rad > 0.0f)) return false;
+    if (!isfinite(aspect) || !(aspect > 0.0f)) return false;
+    if (!isfinite(now_s)) return false;
+    if (sub_frames_per_real == 0) sub_frames_per_real = 1;
+    if (sub_frames_per_real > 6) sub_frames_per_real = 6;
+
+    memset(out_params, 0, sizeof(*out_params));
+    out_params->width = width;
+    out_params->height = height;
+    out_params->fov_y_rad = fov_y_rad;
+    out_params->aspect = aspect;
+
+    // Soft-clamp limit: +/- 2.0 degrees (0.035 rad) gives instant sub-frame
+    // response while keeping exact perspective-corner overscan <= 1.085x (zero OOB streaks).
+    const double max_warp = 0.035;
+    const double max_state = max_warp * 1.45;
+    const double max_overscan_cap = 1.09;
+
+    pthread_mutex_lock(&ctx->lock);
+    double dt_s = 0.00833;
+    if (ctx->last_lead_eval_s > 0.0 && now_s > ctx->last_lead_eval_s) {
+        dt_s = now_s - ctx->last_lead_eval_s;
+        if (dt_s > 0.1) dt_s = 0.1;
+    }
+    ctx->last_lead_eval_s = now_s;
+
+    // Consume incremental live mouse delta since previous sub-frame evaluation.
+    const double dm_x = ctx->rel_accum_x - ctx->rel_last_consumed_x;
+    const double dm_y = ctx->rel_accum_y - ctx->rel_last_consumed_y;
+    ctx->rel_last_consumed_x = ctx->rel_accum_x;
+    ctx->rel_last_consumed_y = ctx->rel_accum_y;
+
+    double imp_yaw = 0.0;
+    double imp_pitch = 0.0;
+    if (ctx->mouse_calib_samples >= 4u) {
+        const double conf_m = (ctx->mouse_calib_samples >= 8u)
+            ? 1.0
+            : ((double)ctx->mouse_calib_samples / 8.0);
+        imp_yaw += dm_x * ctx->mouse_rad_per_count_x * conf_m;
+        imp_pitch += dm_y * ctx->mouse_rad_per_count_y * conf_m;
+    }
+
+    // Also include live gamepad stick velocity if calibrated and active.
+    if (ctx->camera_gain_confidence > 0.05 && ctx->input_ring_count > 0u) {
+        const uint32_t last_idx =
+            (ctx->input_ring_head + REFLEX_INPUT_RING - 1u) % REFLEX_INPUT_RING;
+        const float sx = ctx->input_ring[last_idx].x;
+        const float sy = ctx->input_ring[last_idx].y;
+        if (fabsf(sx) > REFLEX_GAIN_DEADZONE && ctx->camera_gain_samples_yaw > 0u) {
+            imp_yaw += ctx->learned_gain_yaw * (double)sx * dt_s * ctx->camera_gain_confidence;
+        }
+        if (fabsf(sy) > REFLEX_GAIN_DEADZONE && ctx->camera_gain_samples_pitch > 0u) {
+            imp_pitch += ctx->learned_gain_pitch * (double)sy * dt_s * ctx->camera_gain_confidence;
+        }
+    }
+
+    const double sub_div = (double)sub_frames_per_real;
+    ctx->lead_yaw_rad = lead_axis_step(
+        ctx->lead_yaw_rad, imp_yaw, &ctx->obs_rem_yaw_rad,
+        ctx->last_obs_yaw_rad, sub_div, dt_s, max_state);
+    ctx->lead_pitch_rad = lead_axis_step(
+        ctx->lead_pitch_rad, imp_pitch, &ctx->obs_rem_pitch_rad,
+        ctx->last_obs_pitch_rad, sub_div, dt_s, max_state);
+
+    const float yaw_out = (float)(max_warp * tanh(ctx->lead_yaw_rad / max_warp));
+    const float pitch_out = (float)(max_warp * tanh(ctx->lead_pitch_rad / max_warp));
+
+    // Smooth fast-attack / slow-release overscan envelope:
+    // - Attack is immediate so NO frame ever shows a stretched OOB border strip.
+    // - Hold for 1.2s during active aiming prevents zoom-breathing/pumping.
+    // - Gentle release (0.045/s) glides smoothly back to 1.000x at rest.
+    const float req_zoom = metal_reflex_compute_required_overscan(
+        yaw_out, pitch_out, fov_y_rad, aspect, (float)max_overscan_cap);
+    if (ctx->smooth_overscan_zoom < 1.0) ctx->smooth_overscan_zoom = 1.0;
+    if ((double)req_zoom >= ctx->smooth_overscan_zoom) {
+        ctx->smooth_overscan_zoom = (double)req_zoom;
+        if (req_zoom > 1.0005f) {
+            ctx->overscan_hold_until_s = now_s + 1.2;
+        }
+    } else if (now_s > ctx->overscan_hold_until_s) {
+        const double step = 0.045 * dt_s;
+        ctx->smooth_overscan_zoom -= step;
+        if (ctx->smooth_overscan_zoom < (double)req_zoom) {
+            ctx->smooth_overscan_zoom = (double)req_zoom;
+        }
+        if (ctx->smooth_overscan_zoom < 1.0002) {
+            ctx->smooth_overscan_zoom = 1.0;
+        }
+    }
+
+    out_params->delta_yaw_rad = yaw_out;
+    out_params->delta_pitch_rad = pitch_out;
+    out_params->overscan_zoom = (float)ctx->smooth_overscan_zoom;
+    out_params->auto_overscan = false;
+    out_params->max_overscan_zoom = (float)max_overscan_cap;
+    pthread_mutex_unlock(&ctx->lock);
+    return true;
+}
+
 void metal_reflex_reset_latency_stats(MetalReflexContext *ctx) {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->lock);
@@ -1164,5 +1544,11 @@ void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out
     out_stats->learned_gain_yaw = (float)mctx->learned_gain_yaw;
     out_stats->learned_gain_pitch = (float)mctx->learned_gain_pitch;
     out_stats->camera_gain_confidence = (float)mctx->camera_gain_confidence;
+    out_stats->mouse_rad_per_count_x = (float)mctx->mouse_rad_per_count_x;
+    out_stats->mouse_rad_per_count_y = (float)mctx->mouse_rad_per_count_y;
+    out_stats->mouse_calib_samples = mctx->mouse_calib_samples;
+    out_stats->mouse_calib_locked = mctx->mouse_calib_locked;
+    out_stats->current_overscan_zoom =
+        mctx->smooth_overscan_zoom >= 1.0 ? (float)mctx->smooth_overscan_zoom : 1.0f;
     pthread_mutex_unlock(&mctx->lock);
 }

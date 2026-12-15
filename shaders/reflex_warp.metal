@@ -16,7 +16,7 @@ struct ReflexWarpUniforms {
     uint depth_reversed_z;
     uint has_depth;
     uint has_ui;
-    uint pad0;
+    float inv_zoom;
     uint pad1;
 };
 
@@ -90,6 +90,11 @@ kernel void reflex_frame_warp(
     const float2 inv_size = 1.0f / float2((float)u.width, (float)u.height);
     float2 uv = (float2(gid) + 0.5f) * inv_size;
     float2 ndc = uv * 2.0f - 1.0f; // [-1, 1], +x right, +y down
+
+    // v0.6 dynamic overscan zoom: scale NDC rays slightly inward around optical
+    // center so rotated rays remain strictly inside [0, 1]^2 (zero OOB streaks).
+    const float inv_zoom = (u.inv_zoom > 0.5f && u.inv_zoom < 1.0f) ? u.inv_zoom : 1.0f;
+    ndc *= inv_zoom;
 
     // Ray in new camera space (+z forward)
     float3 r = normalize(float3(ndc.x * u.tan_half_fov_x, ndc.y * u.tan_half_fov_y, 1.0f));
@@ -252,50 +257,29 @@ kernel void reflex_frame_warp(
     }
 
     if (oob) {
-        // Bilateral edge-aware directional fill: pull colour inward from the
-        // valid border along the exposure direction, weighting taps by spatial
-        // falloff AND depth similarity so newly revealed background strips
-        // don't smear adjacent foreground pixels.
-        const float2 step_uv = inv_size;
-        float2 inward = float2((old_uv.x < 0.0f) ? 1.0f : ((old_uv.x > 1.0f) ? -1.0f : 0.0f),
-                               (old_uv.y < 0.0f) ? 1.0f : ((old_uv.y > 1.0f) ? -1.0f : 0.0f));
-        if (inward.x == 0.0f && inward.y == 0.0f) inward = float2(1.0f, 0.0f);
-        const float2 lateral = float2(-inward.y, inward.x);
-        const float2 lo = float2(0.0f);
-        const float2 hi = float2(1.0f);
+        // v0.6 mirrored-repeat + soft directional blur fallback for any residual
+        // out-of-bounds strip (e.g. when auto_overscan is off or warp exceeds cap).
+        // Unlike clamp_to_edge (which repeats a single 1-pixel column horizontally),
+        // mirrored reflection preserves spatial frequency and texture variation,
+        // and progressive blur + mild edge feather hides the seam naturally.
+        constexpr sampler mir(coord::normalized, address::mirrored_repeat, filter::linear);
+        const float oob_x = max(0.0f, max(-old_uv.x, old_uv.x - 1.0f));
+        const float oob_y = max(0.0f, max(-old_uv.y, old_uv.y - 1.0f));
+        const float oob_dist = max(oob_x, oob_y);
+        const float blur_px = clamp(1.5f + oob_dist * float(u.width) * 0.25f, 1.5f, 8.0f);
+        const float2 step = inv_size * blur_px;
 
-        float4 acc = float4(0.0f);
-        float wsum = 0.0f;
+        float4 acc = color_in.sample(mir, old_uv) * 0.30f;
+        acc += color_in.sample(mir, old_uv + float2(step.x, 0.0f)) * 0.14f;
+        acc += color_in.sample(mir, old_uv - float2(step.x, 0.0f)) * 0.14f;
+        acc += color_in.sample(mir, old_uv + float2(0.0f, step.y)) * 0.14f;
+        acc += color_in.sample(mir, old_uv - float2(0.0f, step.y)) * 0.14f;
+        acc += color_in.sample(mir, old_uv + float2(step.x, step.y) * 0.7f) * 0.07f;
+        acc += color_in.sample(mir, old_uv - float2(step.x, step.y) * 0.7f) * 0.07f;
 
-        // Center tap (clamped border pixel).
-        {
-            const float sw = 0.28f;
-            acc += c * sw;
-            wsum += sw;
-        }
-
-        const float spatial_w[5] = { 0.20f, 0.14f, 0.08f, 0.15f, 0.15f };
-        const float2 taps[5] = {
-            inward * step_uv * 1.0f,
-            inward * step_uv * 2.0f,
-            inward * step_uv * 3.0f,
-            lateral * step_uv,
-            -lateral * step_uv
-        };
-        for (int i = 0; i < 5; ++i) {
-            const float2 tuv = clamp(clamped + taps[i], lo, hi);
-            float w = spatial_w[i];
-            if (have_z_ref) {
-                const float zt = reflex_decode_depth(reflex_read_depth(depth_in, tuv), u);
-                const float rel = fabs(zt - z_ref) / max(z_ref, 1e-4f);
-                w *= saturate(1.0f - rel / 0.06f);
-            }
-            if (w > 0.0f) {
-                acc += color_in.sample(lin, tuv) * w;
-                wsum += w;
-            }
-        }
-        c = (wsum > 1e-5f) ? (acc / wsum) : color_in.sample(lin, clamped);
+        // Subtle vignette darkening only at deeper OOB excursions so edges stay unobtrusive.
+        const float feather = 1.0f - saturate(oob_dist * 4.0f) * 0.12f;
+        c = float4(acc.rgb * feather, 1.0f);
     }
 
     float3 rgb = c.rgb;

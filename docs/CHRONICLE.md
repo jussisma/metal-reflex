@@ -1,4 +1,4 @@
-# Engineering Chronicle — `metal-reflex` v0.1 → v0.5
+# Engineering Chronicle — `metal-reflex` v0.1 → v0.6
 
 All measurements below are real runs on **Apple M4 Max**, macOS, headless (`make test` / `make bench`; no GUI windows). GPU timings are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians unless noted. Benchmarks and latency traces vary slightly with GPU clock state and OS scheduling; representative captured outputs are recorded verbatim. The test executable itself completes in ~1.4 s (headless, brief GPU work).
 
@@ -266,3 +266,28 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 - Test 10 converged within **0.04 % / 0.01 %** of the true -2.4 / +1.6 rad/s gains in 20 frames even with injected camera-cut and menu frames, and produced **0 backward steps / 0.00000° jitter** across `t = 0.25 → 0.50 → 0.75 → 1.0`.
 - `ULTRA_LOW_LATENCY` forced 1-frame queue depth and 0.35 ms margin yielded the lowest test-mode p50 (**2.224 ms** vs **3.439 ms** ON). At the saturated-GPU bench cadences all capped modes sit near one frame period (30 FPS ~34.2–34.7 ms, 60 FPS ~17.4–17.8 ms) and sub-millisecond differences are within run-to-run noise; OFF remains ~3 frame periods behind at 30 FPS and ~3 at 60 FPS.
 - Headless GPU DVFS causes wide variance on isolated sub-0.1 ms dispatches (0.10–0.28 ms measured for the same depth+UI warp across runs); Test 8's hot-clock warmup before each timed cadence warp stabilizes it around **0.11 ms** per warp in the final capture. Rotation PSNR (57.21 dB), depth+UI world PSNR (56.72 dB), HUD bit-exactness (0 mismatches), and foreground leak count (27) remain unchanged from v0.3/v0.4.
+
+---
+
+## v0.6 — Zero-Jitter Complementary Lead-Buffer Warp & Perspective-Exact Overscan (2026-12-15)
+
+**Scope**
+
+- **Perspective-exact overscan zoom + mirrored-blur OOB fallback (`shaders/reflex_warp.metal`, `src/metal_reflex.m`):**
+  - Exact 4-corner perspective solver `metal_reflex_compute_required_overscan()` (14-iteration binary search, ~30 ns CPU) computing the minimum uniform zoom factor so rotated rays stay strictly inside `[0, 1]²` (packed into `ReflexWarpUniforms.inv_zoom`, preserving the 64-byte uniform layout).
+  - Replaced constant-column `clamp_to_edge` out-of-bounds fill (which produced 1-pixel stretched horizontal border strips) with `address::mirrored_repeat` + 7-tap OOB-distance-scaled soft directional blur and subtle vignette feathering.
+- **Engine-agnostic complementary lead-buffer controller (`include/metal_reflex.h`, `src/metal_reflex.m`):**
+  - `metal_reflex_record_relative_delta()`: 1000 Hz relative pointer delta ingestion.
+  - `metal_reflex_on_real_frame_observed()`: 4-frame delay-aligned, sign-locked mouse gain calibrator (locks after 16 steady-direction samples) + per-real-frame realized-rotation drain budget.
+  - `metal_reflex_compute_lead_warp()`: complementary lead-buffer update (`+gain * dm_step - obs / M`) cancelling real-frame boundary sawtooth steps identically across interpolated and real frames under 2-frame game pipeline lag and nonlinear sensitivity curves, paired with fast-attack / 1.2 s-hold / slow-release overscan smoothing (zero zoom-breathing, exact `0.0000°` rest warp).
+- **Documentation:** `docs/ADR/ADR-004-lead-buffer-zero-jitter-and-overscan-warp.md`, updated `docs/CHRONICLE.md`.
+
+**`make test && make bench && lipo -info` — Apple M4 Max (real final-run capture)**
+
+| Check | Real result |
+|---|---|
+| Build | `-Wall -Wextra -Werror`, **0 warnings / 0 errors**; universal `x86_64 arm64` dylib |
+| Rotational warp @ 1080p | GPU median **0.044 ms** (max 0.045 ms); **22.97 → 57.21 dB** (+34.24 dB) |
+| **Test 11 — Overscan + Mirrored-Blur Edge Guard @ 2.2°** | `req_zoom = 1.0908×`; `src_hgrad = 0.165` → `overscan_hgrad = 0.166`, `mirrored_hgrad = 0.238` (**0** flat 1-px border streaks) |
+| **Test 12 — Lead-Buffer Zero-Jitter Control Law** (2-frame lag, nonlinear curve, start/steady/stop/reverse) | `calib_err = 0.00%` (`locked = 1`); `max_backward_jump = 0.0758°` (vs `1.533°` naive snapshot delta — **20× reduction**); onset latency **8.3 ms** (1st 120 Hz subframe); `max_overscan = 1.0666×`; `rest_warp = 0.0000°` |
+| `make bench` 30 FPS / 60 FPS | 30 FPS: `OFF 99.2 ms → ULTRA 34.4 ms`; 60 FPS: `OFF 50.4 ms → ULTRA 17.0 ms` |

@@ -44,6 +44,11 @@ typedef struct MetalReflexWarpParams {
     bool depth_reversed_z; // true when depth_in is reversed-Z (1 = near plane, 0 = far plane)
     float near_plane;      // Near plane distance (> 0)
     float far_plane;       // Far plane distance (> near_plane)
+
+    // --- v0.6 extensions (zero-initialise for legacy v0.1..v0.5 behaviour) ---
+    float overscan_zoom;     // >= 1.0 zooms ray frustum inward so rotated UVs stay in [0,1]; <= 1.0 = off
+    bool auto_overscan;      // true => compute exact minimum zoom covering all 4 corners
+    float max_overscan_zoom; // Optional cap for auto_overscan (<= 1.0 => default 1.08f)
 } MetalReflexWarpParams;
 
 typedef struct MetalReflexStats {
@@ -70,6 +75,13 @@ typedef struct MetalReflexStats {
     float learned_gain_yaw;      // rad/s per unit input (signed), e.g. -2.4 for inverted X
     float learned_gain_pitch;    // rad/s per unit input (signed)
     float camera_gain_confidence; // [0, 1]; 0 until calibrated, scales continuous warps
+
+    // --- v0.6 extensions: relative-delta calibrator + lead-buffer telemetry ---
+    float mouse_rad_per_count_x;
+    float mouse_rad_per_count_y;
+    uint32_t mouse_calib_samples;
+    bool mouse_calib_locked;
+    float current_overscan_zoom;
 } MetalReflexStats;
 
 // v0.3: Inputs for metal_reflex_compute_mfg_residual_warp().
@@ -233,6 +245,50 @@ bool metal_reflex_compute_continuous_warp(
     uint32_t width, uint32_t height,
     float fov_y_rad, float aspect,
     MetalReflexWarpParams *out_params
+);
+
+// --- v0.6: relative-delta (mouse) ingestion + zero-jitter lead-buffer warp ---
+// Record a high-frequency raw relative pointer delta (e.g. 1000 Hz mouse deltaX/deltaY).
+void metal_reflex_record_relative_delta(
+    MetalReflexContext *ctx,
+    double dx,
+    double dy,
+    double now_s
+);
+
+// Notify the controller when a real frame's GPU-measured camera rotation arrives
+// (typically from metal_reflex_poll_observed_camera). Updates the sign-locked,
+// delay-aligned relative-delta calibrator and arms the realized per-frame drain
+// so the complementary lead buffer stays continuous across real-frame boundaries.
+void metal_reflex_on_real_frame_observed(
+    MetalReflexContext *ctx,
+    float observed_yaw_rad,
+    float observed_pitch_rad,
+    double frame_dt_s
+);
+
+// Compute a strictly continuous, zero-jitter late-latch warp using the v0.6
+// complementary lead-buffer control law (incremental live mouse/stick impulse
+// minus per-subframe realized rotation drain) with smoothed fast-attack /
+// slow-release overscan zoom so rotated edges never show stretched border strips.
+// sub_frames_per_real: total presented frames per real frame (e.g. 4 for x4 MFG, 1 for native).
+bool metal_reflex_compute_lead_warp(
+    MetalReflexContext *ctx,
+    uint32_t sub_frames_per_real,
+    double now_s,
+    uint32_t width, uint32_t height,
+    float fov_y_rad, float aspect,
+    MetalReflexWarpParams *out_params
+);
+
+// Pure helper: exact minimum uniform overscan zoom (>= 1.0) guaranteeing all 4
+// rotated viewport corners stay inside [0, 1]^2 (capped at max_zoom).
+float metal_reflex_compute_required_overscan(
+    float delta_yaw_rad,
+    float delta_pitch_rad,
+    float fov_y_rad,
+    float aspect,
+    float max_zoom
 );
 
 void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out_stats);
