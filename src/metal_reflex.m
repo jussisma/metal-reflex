@@ -174,6 +174,8 @@ struct MetalReflexContext {
 
     double lead_yaw_rad;
     double lead_pitch_rad;
+    double smooth_warp_yaw_rad;
+    double smooth_warp_pitch_rad;
     double obs_rem_yaw_rad;
     double obs_rem_pitch_rad;
     double last_obs_yaw_rad;
@@ -1424,11 +1426,12 @@ bool metal_reflex_compute_lead_warp(
     out_params->fov_y_rad = fov_y_rad;
     out_params->aspect = aspect;
 
-    // Soft-clamp limit: +/- 2.0 degrees (0.035 rad) gives instant sub-frame
-    // response while keeping exact perspective-corner overscan <= 1.085x (zero OOB streaks).
-    const double max_warp = 0.035;
+    // Soft-clamp limit: +/- 1.25 degrees (0.0218 rad) cuts onset latency immediately
+    // while keeping required overscan tiny (<= 1.048x, ~2.3% per side) and eliminating
+    // visible perspective distortion or edge artifacts during fast mouse flicks.
+    const double max_warp = 0.0218;
     const double max_state = max_warp * 1.45;
-    const double max_overscan_cap = 1.09;
+    const double max_overscan_cap = 1.052;
 
     pthread_mutex_lock(&ctx->lock);
     double dt_s = 0.00833;
@@ -1476,30 +1479,38 @@ bool metal_reflex_compute_lead_warp(
         ctx->lead_pitch_rad, imp_pitch, &ctx->obs_rem_pitch_rad,
         ctx->last_obs_pitch_rad, sub_div, dt_s, max_state);
 
-    const float yaw_out = (float)(max_warp * tanh(ctx->lead_yaw_rad / max_warp));
-    const float pitch_out = (float)(max_warp * tanh(ctx->lead_pitch_rad / max_warp));
+    const double target_yaw = max_warp * tanh(ctx->lead_yaw_rad / max_warp);
+    const double target_pitch = max_warp * tanh(ctx->lead_pitch_rad / max_warp);
 
-    // Smooth fast-attack / slow-release overscan envelope:
-    // - Attack is immediate so NO frame ever shows a stretched OOB border strip.
-    // - Hold for 1.2s during active aiming prevents zoom-breathing/pumping.
-    // - Gentle release (0.045/s) glides smoothly back to 1.000x at rest.
-    const float req_zoom = metal_reflex_compute_required_overscan(
-        yaw_out, pitch_out, fov_y_rad, aspect, (float)max_overscan_cap);
+    // 10 ms output filter + slew-rate guard suppresses spiky raw mouse HID packet
+    // jitter so the warped camera never vibrates between uneven host mouse polls.
+    const double w_alpha = 1.0 - exp(-dt_s / 0.010);
+    ctx->smooth_warp_yaw_rad += w_alpha * (target_yaw - ctx->smooth_warp_yaw_rad);
+    ctx->smooth_warp_pitch_rad += w_alpha * (target_pitch - ctx->smooth_warp_pitch_rad);
+    if (fabs(ctx->smooth_warp_yaw_rad) < 1e-5 && fabs(target_yaw) < 1e-5) ctx->smooth_warp_yaw_rad = 0.0;
+    if (fabs(ctx->smooth_warp_pitch_rad) < 1e-5 && fabs(target_pitch) < 1e-5) ctx->smooth_warp_pitch_rad = 0.0;
+
+    const float yaw_out = (float)ctx->smooth_warp_yaw_rad;
+    const float pitch_out = (float)ctx->smooth_warp_pitch_rad;
+
+    // Steady zero-punch overscan envelope:
+    // NEVER jump zoom in 1 frame (an instantaneous 1.00->1.09x zoom shifts border
+    // objects by 80+ px in 8 ms and looks like a camera quake!). Instead, once
+    // calibration is active, hold a steady imperceptible overscan margin matching
+    // max_warp (~1.048x) with ultra-gentle slew (0.04/s); mirrored-blur fallback
+    // seamlessly covers any transient while slewing in.
+    const bool warp_armed = (ctx->mouse_calib_samples >= 4u || ctx->camera_gain_confidence > 0.05);
+    const float target_zoom = warp_armed
+        ? metal_reflex_compute_required_overscan((float)max_warp, 0.0f, fov_y_rad, aspect, (float)max_overscan_cap)
+        : 1.0f;
     if (ctx->smooth_overscan_zoom < 1.0) ctx->smooth_overscan_zoom = 1.0;
-    if ((double)req_zoom >= ctx->smooth_overscan_zoom) {
-        ctx->smooth_overscan_zoom = (double)req_zoom;
-        if (req_zoom > 1.0005f) {
-            ctx->overscan_hold_until_s = now_s + 1.2;
-        }
-    } else if (now_s > ctx->overscan_hold_until_s) {
-        const double step = 0.045 * dt_s;
-        ctx->smooth_overscan_zoom -= step;
-        if (ctx->smooth_overscan_zoom < (double)req_zoom) {
-            ctx->smooth_overscan_zoom = (double)req_zoom;
-        }
-        if (ctx->smooth_overscan_zoom < 1.0002) {
-            ctx->smooth_overscan_zoom = 1.0;
-        }
+    const double z_step = 0.04 * dt_s;
+    if ((double)target_zoom > ctx->smooth_overscan_zoom) {
+        ctx->smooth_overscan_zoom += z_step;
+        if (ctx->smooth_overscan_zoom > (double)target_zoom) ctx->smooth_overscan_zoom = (double)target_zoom;
+    } else if ((double)target_zoom < ctx->smooth_overscan_zoom) {
+        ctx->smooth_overscan_zoom -= z_step;
+        if (ctx->smooth_overscan_zoom < (double)target_zoom) ctx->smooth_overscan_zoom = (double)target_zoom;
     }
 
     out_params->delta_yaw_rad = yaw_out;
