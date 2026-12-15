@@ -291,3 +291,9 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 | **Test 11 — Overscan + Mirrored-Blur Edge Guard @ 2.2°** | `req_zoom = 1.0908×`; `src_hgrad = 0.165` → `overscan_hgrad = 0.166`, `mirrored_hgrad = 0.238` (**0** flat 1-px border streaks) |
 | **Test 12 — Lead-Buffer Zero-Jitter Control Law** (2-frame lag, nonlinear curve, start/steady/stop/reverse) | `calib_err = 0.00%` (`locked = 1`); `max_backward_jump = 0.0758°` (vs `1.533°` naive snapshot delta — **20× reduction**); onset latency **8.3 ms** (1st 120 Hz subframe); `max_overscan = 1.0666×`; `rest_warp = 0.0000°` |
 | `make bench` 30 FPS / 60 FPS | 30 FPS: `OFF 99.2 ms → ULTRA 34.4 ms`; 60 FPS: `OFF 50.4 ms → ULTRA 17.0 ms` |
+
+### v0.6.1 Field Refinement (`7da8d72`) — Eliminating 1-Frame Zoom Punch & Raw Mouse HID Spikes
+
+- Live 30→120 FPS mouse testing confirmed 0 border-stretch pixels and 0 backward sign reversals, but surfaced two remaining shake sources unique to mouse-to-stick emulation:
+  1. **Instantaneous `1.00× → 1.09×` overscan attack:** jumping zoom by +9% in a single 8 ms frame pushed border pixels outward by ~80 px, reading visually as a camera punch/quake on mouse onset. Fixed by slewing smoothly at `0.04/s` to a steady `~1.046×` margin while calibrated (mirrored-blur handles the brief slew-in).
+  2. **Unsmoothed raw mouse HID bursts vs 25 ms velocity-smoothed game input:** clamped `max_warp` to `±1.25°` (`0.0218 rad`) and added a `10 ms` critically-damped output filter on `smooth_warp_yaw/pitch`, dropping `max_backward_jump` further from `0.0758°` → **`0.0434°`** (`rest_warp = 0.0015°`, `max_overscan = 1.0464×`, all 12 GPU tests PASS).
