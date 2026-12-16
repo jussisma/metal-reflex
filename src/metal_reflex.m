@@ -50,9 +50,9 @@ typedef struct ReflexWarpUniforms {
     float fg_lock_ndc;
     float fg_static_mv_max_px_sq;
     uint32_t has_translation;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    float depth_c0;
+    float depth_c1;
+    float depth_fn;
 } ReflexWarpUniforms;
 
 _Static_assert(sizeof(ReflexWarpUniforms) == 128, "shader uniform layout must stay 128 bytes (16-byte aligned)");
@@ -68,8 +68,8 @@ typedef struct ReflexMvUniforms {
     float aspect;
     uint32_t has_depth;
     uint32_t depth_reversed_z;
-    uint32_t pad0;
-    uint32_t pad1;
+    float tan_half_fov_x;
+    float tan_half_fov_y;
 } ReflexMvUniforms;
 
 typedef struct ReflexMvResult {
@@ -729,6 +729,20 @@ bool metal_reflex_encode_frame_warp_mv(
             (fabsf(u.delta_pos_x) > 1e-6f ||
              fabsf(u.delta_pos_y) > 1e-6f ||
              fabsf(u.delta_pos_z) > 1e-6f) ? 1u : 0u;
+        {
+            // v1.2: linear depth denominator c0 + c1*d and fn = f*n.
+            const float dn = fmaxf(params->near_plane, 1e-5f);
+            const float df = fmaxf(params->far_plane, dn + 1e-4f);
+            const float drange = df - dn;
+            u.depth_fn = df * dn;
+            if (params->depth_reversed_z) {
+                u.depth_c0 = dn;
+                u.depth_c1 = drange;
+            } else {
+                u.depth_c0 = df;
+                u.depth_c1 = -drange;
+            }
+        }
         float eff_zoom = (isfinite(params->overscan_zoom) && params->overscan_zoom > 1.0f)
             ? params->overscan_zoom
             : 1.0f;
@@ -1046,6 +1060,9 @@ static bool encode_mv_kernel(
         u.aspect = aspect;
         u.has_depth = use_depth ? 1u : 0u;
         u.depth_reversed_z = depth_reversed_z ? 1u : 0u;
+        const float tan_y = tanf(fov_y_rad * 0.5f);
+        u.tan_half_fov_y = tan_y;
+        u.tan_half_fov_x = tan_y * aspect;
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx->pso_mv];

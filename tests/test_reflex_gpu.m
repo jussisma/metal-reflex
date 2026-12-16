@@ -447,6 +447,202 @@ static void render_road_scene(
     }
 }
 
+
+// --- v1.2 Test 18 high-speed driving scene helpers ---
+static const float DRV_TRAFFIC_Z = 3.0f;
+static const float DRV_TRAFFIC_X0 = 1.05f;
+static const float DRV_TRAFFIC_X1 = 2.85f;
+static const float DRV_TRAFFIC_H = 1.32f;
+
+static bool driving_road_hit(
+    float dx, float dy, float dz, float a, float b,
+    float *out_z, float *out_x
+) {
+    const float denom = dy - b * dz;
+    if (!(denom > 1e-4f)) return false;
+    const float s = a / denom;
+    if (!(s > 0.0f)) return false;
+    const float z = s * dz;
+    if (!(z >= 0.5f && z <= 35.0f)) return false;
+    if (out_z) *out_z = z;
+    if (out_x) *out_x = s * dx;
+    return true;
+}
+
+static bool driving_traffic_box(
+    float dx, float dy, float dz, float plane_a, float plane_b,
+    float *out_x, float *out_y
+) {
+    if (!(fabsf(dz) > 1e-4f)) return false;
+    const float s = DRV_TRAFFIC_Z / dz;
+    const float tx = s * dx;
+    const float ty = s * dy;
+    const float road_y = plane_a + plane_b * DRV_TRAFFIC_Z;
+    if (tx < DRV_TRAFFIC_X0 || tx > DRV_TRAFFIC_X1) return false;
+    if (ty < road_y - DRV_TRAFFIC_H || ty > road_y - 0.03f) return false;
+    if (out_x) *out_x = tx;
+    if (out_y) *out_y = ty;
+    return true;
+}
+
+static void driving_traffic_color(float x, float y, float rgb[3]) {
+    // Bright oncoming vehicle body (teal/amber bands, never red) so a frozen
+    // depth-only sample mismatches strongly against the rotated ground truth.
+    const float stripes = 0.5f + 0.5f * sinf(x * 18.0f + y * 26.0f);
+    const float panel = 0.5f + 0.5f * cosf(x * 7.0f - y * 9.0f + 0.4f);
+    rgb[0] = 0.10f + 0.25f * panel;
+    rgb[1] = 0.45f + 0.42f * stripes;
+    rgb[2] = 0.55f + 0.38f * (1.0f - stripes);
+}
+
+// Render the Test 18 driving scene: sloped road (z = 1.8 .. 35 m) with bright
+// lane markings, an oncoming traffic vehicle at z = 3.0 m on the right, and a
+// screen-anchored player vehicle in the lower-centre foreground at player_z.
+static void render_driving_scene(
+    uint8_t *rgba, float *depth_ndc, float *mv,
+    uint32_t w, uint32_t h,
+    float yaw, float fov_y, float near_p, float far_p,
+    float plane_a, float plane_b,
+    uint32_t cx0, uint32_t cx1, uint32_t cy0, uint32_t cy1,
+    float player_z
+) {
+    const float tan_y = tanf(fov_y * 0.5f);
+    const float tan_x = tan_y * ((float)w / (float)h);
+    const float cy = cosf(yaw), sy = sinf(yaw);
+    for (uint32_t y = 0; y < h; ++y) {
+        const float ndc_y = (((float)y + 0.5f) / (float)h) * 2.0f - 1.0f;
+        for (uint32_t x = 0; x < w; ++x) {
+            const float ndc_x = (((float)x + 0.5f) / (float)w) * 2.0f - 1.0f;
+            const float rx = ndc_x * tan_x;
+            const float ry = ndc_y * tan_y;
+            const float dx = cy * rx + sy;
+            const float dy = ry;
+            const float dz = -sy * rx + cy;
+            const bool in_player = (x >= cx0 && x < cx1 && y >= cy0 && y < cy1);
+            float rgb[3];
+            float z_d = far_p;
+            bool traffic = false;
+            float z_hit = 0.0f, x_hit = 0.0f;
+            const bool road_hit = driving_road_hit(
+                dx, dy, dz, plane_a, plane_b, &z_hit, &x_hit);
+            if (road_hit) {
+                road_paint(x_hit, z_hit, rgb);
+                z_d = z_hit;
+            } else {
+                road_sky_color(dy, dz, rgb);
+                z_d = far_p;
+            }
+            float tx = 0.0f, ty = 0.0f;
+            if (driving_traffic_box(dx, dy, dz, plane_a, plane_b, &tx, &ty)) {
+                if (!road_hit || z_hit > DRV_TRAFFIC_Z) {
+                    driving_traffic_color(tx, ty, rgb);
+                    z_d = DRV_TRAFFIC_Z;
+                    traffic = true;
+                }
+            }
+            if (in_player) {
+                road_char_color(x, y, rgb);
+                z_d = player_z;
+            }
+            const size_t p = (size_t)y * w + x;
+            rgba[p * 4 + 0] = (uint8_t)lrintf(fminf(1.0f, fmaxf(0.0f, rgb[0])) * 255.0f);
+            rgba[p * 4 + 1] = (uint8_t)lrintf(fminf(1.0f, fmaxf(0.0f, rgb[1])) * 255.0f);
+            rgba[p * 4 + 2] = (uint8_t)lrintf(fminf(1.0f, fmaxf(0.0f, rgb[2])) * 255.0f);
+            rgba[p * 4 + 3] = 255;
+            if (depth_ndc) {
+                depth_ndc[p] = ndc_depth_from_z(fmaxf(z_d, 1e-4f), near_p, far_p, true);
+            }
+            if (mv) {
+                float mvx = 0.0f, mvy = 0.0f;
+                if (!in_player) {
+                    if (traffic) {
+                        mvx = -70.0f; // oncoming traffic, fast horizontal crossing
+                    } else if (road_hit) {
+                        mvy = 45.0f;  // road rushing past camera
+                    }
+                }
+                mv[p * 2 + 0] = mvx;
+                mv[p * 2 + 1] = mvy;
+            }
+        }
+    }
+}
+
+// Near-band PSNR over the sloped road (1.8 m <= z <= 4.0 m) and oncoming
+// traffic vehicle (z = 3.0 m), excluding the screen-anchored player vehicle
+// and a 48 px feather/disocclusion margin around it.
+static bool driving_near_sample(
+    float dx, float dy, float dz, float plane_a, float plane_b
+) {
+    float z_hit = 0.0f, x_hit = 0.0f;
+    if (driving_road_hit(dx, dy, dz, plane_a, plane_b, &z_hit, &x_hit)) {
+        if (z_hit >= 1.8f && z_hit <= 4.0f) return true;
+    }
+    return driving_traffic_box(dx, dy, dz, plane_a, plane_b, NULL, NULL);
+}
+
+static double driving_near_band_psnr(
+    const uint8_t *out, const uint8_t *gt,
+    uint32_t w, uint32_t h,
+    float yaw, float fov_y, float plane_a, float plane_b,
+    uint32_t cx0, uint32_t cx1, uint32_t cy0, uint32_t cy1,
+    size_t *out_samples
+) {
+    const float tan_y = tanf(fov_y * 0.5f);
+    const float tan_x = tan_y * ((float)w / (float)h);
+    const float cy = cosf(yaw), sy = sinf(yaw);
+    double mse = 0.0;
+    size_t n = 0;
+    const int margin = 48;
+    const int border = 96;
+    for (uint32_t y = (uint32_t)border; y < h - (uint32_t)border; ++y) {
+        const float ndc_y = (((float)y + 0.5f) / (float)h) * 2.0f - 1.0f;
+        for (uint32_t x = (uint32_t)border; x < w - (uint32_t)border; ++x) {
+            const int xi = (int)x, yi = (int)y;
+            if (xi >= (int)cx0 - margin && xi <= (int)cx1 + margin &&
+                yi >= (int)cy0 - margin && yi <= (int)cy1 + margin) {
+                continue;
+            }
+            const float ndc_x = (((float)x + 0.5f) / (float)w) * 2.0f - 1.0f;
+            const float rx = ndc_x * tan_x;
+            const float ry = ndc_y * tan_y;
+            const float dx = cy * rx + sy;
+            const float dy = ry;
+            const float dz = -sy * rx + cy;
+            // Exclude a small silhouette margin around the oncoming vehicle
+            // (bilinear edge anti-aliasing vs analytic GT, same convention as
+            // the 48 px player-vehicle margin above).
+            if (fabsf(dz) > 1e-4f) {
+                const float s_t = DRV_TRAFFIC_Z / dz;
+                const float tx = s_t * dx;
+                const float ty = s_t * dy;
+                const float road_y = plane_a + plane_b * DRV_TRAFFIC_Z;
+                const float y0 = road_y - DRV_TRAFFIC_H;
+                const float y1 = road_y - 0.03f;
+                const float m = 0.015f;
+                const bool near_box =
+                    tx > DRV_TRAFFIC_X0 - m && tx < DRV_TRAFFIC_X1 + m &&
+                    ty > y0 - m && ty < y1 + m;
+                const bool core_box =
+                    tx > DRV_TRAFFIC_X0 + m && tx < DRV_TRAFFIC_X1 - m &&
+                    ty > y0 + m && ty < y1 - m;
+                if (near_box && !core_box) continue;
+            }
+            if (!driving_near_sample(dx, dy, dz, plane_a, plane_b)) continue;
+            const size_t idx = (size_t)y * w + x;
+            for (int c = 0; c < 3; ++c) {
+                const double d = (double)out[idx * 4 + c] - (double)gt[idx * 4 + c];
+                mse += d * d;
+                n++;
+            }
+        }
+    }
+    if (out_samples) *out_samples = n;
+    if (n == 0) return 99.0;
+    mse /= (double)n;
+    return mse < 1e-9 ? 99.0 : 10.0 * log10((255.0 * 255.0) / mse);
+}
+
 // PSNR over the road/ground transition band z in [2 m, 6 m] outside the
 // screen-anchored character (and its 48 px disocclusion/feather margin).
 static double road_band_psnr(
@@ -2915,6 +3111,165 @@ int main(void) {
             tex_mv17 = nil;
             free(mv17_cpu);
             free(md17_cpu);
+        }
+
+
+        // --- Test 18 (v1.2): 3rd-Person High-Speed Driving Scene (Car Lock + Sloped Road + Oncoming Traffic) ---
+        {
+            const float near18 = 0.1f, far18 = 1000.0f;
+            const float fov18 = 65.0f * (float)M_PI / 180.0f;
+            const float aspect18 = (float)W / (float)H;
+            const float yaw18 = 2.0f * (float)M_PI / 180.0f;
+            const float fg_cut18 = 4.0f;
+            const float plane_b18 = 0.05f;
+            const float tan_y18 = tanf(fov18 * 0.5f);
+            const float plane_a18 = 1.8f * (tan_y18 - plane_b18);
+            const float player_z18 = 2.6f;
+            const uint32_t cx0_18 = (uint32_t)((double)W * 0.38);
+            const uint32_t cx1_18 = (uint32_t)((double)W * 0.62);
+            const uint32_t cy0_18 = (uint32_t)((double)H * 0.56);
+            const uint32_t cy1_18 = (uint32_t)((double)H * 0.92);
+
+            float *mv18_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+            float *md18_cpu = malloc((size_t)W * H * sizeof(float));
+            if (!mv18_cpu || !md18_cpu) {
+                fprintf(stderr, "FAIL: Test 18 allocation\n");
+                return 21;
+            }
+            MTLTextureDescriptor *mv18_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:W height:H mipmapped:NO];
+            mv18_desc.usage = MTLTextureUsageShaderRead;
+            mv18_desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex_mv18 = [device newTextureWithDescriptor:mv18_desc];
+            if (!tex_mv18) {
+                fprintf(stderr, "FAIL: Test 18 MV texture allocation\n");
+                return 21;
+            }
+
+            // Old frame (camera yaw 0) with depth + near-band MVs; ground truth
+            // at late-latch yaw +2.0 deg. The player vehicle is screen-anchored
+            // identically in both frames.
+            render_driving_scene(old_cpu, md18_cpu, mv18_cpu, W, H,
+                                 0.0f, fov18, near18, far18,
+                                 plane_a18, plane_b18,
+                                 cx0_18, cx1_18, cy0_18, cy1_18, player_z18);
+            render_driving_scene(gt_cpu, NULL, NULL, W, H,
+                                 yaw18, fov18, near18, far18,
+                                 plane_a18, plane_b18,
+                                 cx0_18, cx1_18, cy0_18, cy1_18, player_z18);
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:old_cpu bytesPerRow:W * 4];
+            [tex_depth replaceRegion:region mipmapLevel:0 withBytes:md18_cpu bytesPerRow:W * 4];
+            [tex_mv18 replaceRegion:region mipmapLevel:0 withBytes:mv18_cpu bytesPerRow:W * 8];
+
+            MetalReflexWarpParams wp18;
+            memset(&wp18, 0, sizeof(wp18));
+            wp18.width = W;
+            wp18.height = H;
+            wp18.delta_yaw_rad = yaw18;
+            wp18.delta_pitch_rad = 0.0f;
+            wp18.fov_y_rad = fov18;
+            wp18.aspect = aspect18;
+            wp18.depth_reversed_z = true;
+            wp18.near_plane = near18;
+            wp18.far_plane = far18;
+            wp18.foreground_lock_depth_m = fg_cut18;
+            wp18.auto_foreground_lock = false;
+            wp18.mv_scale_x = 1.0f / (float)W;
+            wp18.mv_scale_y = 1.0f / (float)H;
+            wp18.fg_static_mv_max_px = 0.0f;
+
+            // 1) Depth-only baseline (no MV): freezes the whole near band
+            // (road + oncoming traffic) at its depth cutoff.
+            id<MTLCommandBuffer> cb18d = [queue commandBuffer];
+            if (!metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)cb18d,
+                    (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                    (__bridge void *)tex_out, &wp18)) {
+                fprintf(stderr, "FAIL: Test 18 depth-only warp encode\n");
+                return 21;
+            }
+            [cb18d commit];
+            [cb18d waitUntilCompleted];
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            size_t drive_depth_samples = 0;
+            const double drive_depth_psnr = driving_near_band_psnr(
+                out_cpu, gt_cpu, W, H, yaw18, fov18,
+                plane_a18, plane_b18, cx0_18, cx1_18, cy0_18, cy1_18,
+                &drive_depth_samples);
+
+            // 2) MV+Depth character-only lock: 2 warmups + 5 timed dispatches.
+            double drive_times[5] = { 0.0 };
+            for (int iter = 0; iter < 7; ++iter) {
+                id<MTLCommandBuffer> cb18 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp_mv(ctx, (__bridge void *)cb18,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth,
+                        (__bridge void *)tex_mv18, NULL,
+                        (__bridge void *)tex_out, &wp18)) {
+                    fprintf(stderr, "FAIL: Test 18 MV+Depth warp encode\n");
+                    return 21;
+                }
+                [cb18 commit];
+                [cb18 waitUntilCompleted];
+                if (iter >= 2) {
+                    drive_times[iter - 2] =
+                        (cb18.GPUEndTime - cb18.GPUStartTime) * 1000.0;
+                }
+            }
+            const double drive_gpu_median = median_double(drive_times, 5);
+            double drive_gpu_max = drive_times[0];
+            for (int i = 1; i < 5; ++i) {
+                if (drive_times[i] > drive_gpu_max) drive_gpu_max = drive_times[i];
+            }
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            size_t drive_mv_samples = 0;
+            const double drive_mv_psnr = driving_near_band_psnr(
+                out_cpu, gt_cpu, W, H, yaw18, fov18,
+                plane_a18, plane_b18, cx0_18, cx1_18, cy0_18, cy1_18,
+                &drive_mv_samples);
+
+            size_t car18_mismatches = 0, car18_interior_pixels = 0;
+            size_t car18_leaks = 0;
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t i = (size_t)y * W + x;
+                    const bool in_car = (x >= cx0_18 && x < cx1_18 &&
+                                         y >= cy0_18 && y < cy1_18);
+                    if (in_car) {
+                        const bool interior = (x >= cx0_18 + 3 && x + 3 < cx1_18 &&
+                                               y >= cy0_18 + 3 && y + 3 < cy1_18);
+                        if (!interior) continue;
+                        car18_interior_pixels++;
+                        for (int c = 0; c < 3; ++c) {
+                            if (abs((int)out_cpu[i * 4 + c] -
+                                    (int)old_cpu[i * 4 + c]) > 1) {
+                                car18_mismatches++;
+                                break;
+                            }
+                        }
+                    } else if (out_cpu[i * 4 + 0] > 195 &&
+                               out_cpu[i * 4 + 1] < 60 &&
+                               out_cpu[i * 4 + 2] < 60) {
+                        car18_leaks++;
+                    }
+                }
+            }
+            printf("  [v1.2 MV+Depth Driving Scene: Car Lock + Sloped Road + Oncoming Traffic @ 1080p] gpu_median=%.3f ms (max=%.3f ms) | depth_only_near_PSNR=%.2f dB -> mv_depth_near_PSNR=%.2f dB (near_px=%zu) | player_interior_mismatches=%zu/%zu | player_to_bg_leaks=%zu\n",
+                   drive_gpu_median, drive_gpu_max, drive_depth_psnr,
+                   drive_mv_psnr, drive_mv_samples / 3, car18_mismatches,
+                   car18_interior_pixels, car18_leaks);
+            if (car18_mismatches != 0 || car18_leaks != 0 ||
+                !(drive_mv_psnr >= 52.0) || car18_interior_pixels < 50000 ||
+                drive_mv_samples / 3 < 50000 || !(drive_gpu_median <= 0.25) ||
+                !(drive_depth_psnr < 25.0)) {
+                fprintf(stderr, "FAIL: v1.2 MV+Depth driving scene failed (gpu=%.3f ms depth_psnr=%.2f mv_psnr=%.2f car_mis=%zu/%zu leaks=%zu near_px=%zu)\n",
+                        drive_gpu_median, drive_depth_psnr, drive_mv_psnr,
+                        car18_mismatches, car18_interior_pixels, car18_leaks,
+                        drive_mv_samples / 3);
+                return 21;
+            }
+            tex_mv18 = nil;
+            free(mv18_cpu);
+            free(md18_cpu);
         }
 
         metal_reflex_destroy(ctx);

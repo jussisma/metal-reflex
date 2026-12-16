@@ -34,9 +34,11 @@ struct ReflexWarpUniforms {
     float fg_lock_ndc;
     float fg_static_mv_max_px_sq;
     uint has_translation;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    // v1.2: host-precomputed linear depth denominator c0 + c1*d and fn = f*n
+    // (zero near/far clamping, range arithmetic or reversed-Z branches per pixel).
+    float depth_c0;
+    float depth_c1;
+    float depth_fn;
 };
 
 static_assert(sizeof(ReflexWarpUniforms) == 128, "ReflexWarpUniforms size must match host");
@@ -44,13 +46,8 @@ static_assert(sizeof(ReflexWarpUniforms) == 128, "ReflexWarpUniforms size must m
 // Convert NDC depth in [0,1] to positive view-space Z distance.
 static inline float reflex_decode_depth(float d, constant ReflexWarpUniforms &u) {
     d = clamp(d, 0.0f, 1.0f);
-    const float n = max(u.near_plane, 1e-5f);
-    const float f = max(u.far_plane, n + 1e-4f);
-    const float fn = f * n;
-    const float range = f - n;
-    float denom = (u.depth_reversed_z != 0u) ? (n + d * range) : (f - d * range);
-    denom = max(denom, 1e-6f);
-    return fn / denom;
+    const float denom = max(u.depth_c0 + u.depth_c1 * d, 1e-6f);
+    return u.depth_fn / denom;
 }
 
 static inline float reflex_read_depth(
@@ -205,12 +202,27 @@ kernel void reflex_frame_warp(
 
     if (gid.x >= u.width || gid.y >= u.height) return;
 
+    // v1.2: opaque UI (HUD / reticle / minimap) is composited 1:1 after the
+    // warp, so write it immediately and skip 100% of ray rotation, depth solve,
+    // translation fixed-point search and colour sampling. Semi-transparent UI
+    // is fetched once here and kept in packed half registers for compositing.
+    bool ui_semi = false;
+    if (u.has_ui != 0u &&
+        gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
+        const float4 ui = ui_tex.read(gid);
+        if (ui.a >= 0.999999f) {
+            color_out.write(float4(ui.rgb, 1.0f), gid);
+            return;
+        }
+        ui_semi = (ui.a > 0.0f);
+    }
+
     float2 uv = (float2(gid) + 0.5f) * inv_size;
     const float2 uv_zoomed = (uv - 0.5f) * inv_zoom + 0.5f;
 
     bool fg_blend_active = false;
     float fg_alpha = 0.0f;
-    float3 fg_rgb = float3(0.0f);
+    half3 fg_rgb = half3(0.0h);
 
     if (fg_lock_on) {
         const int2 fdp = clamp(
@@ -246,16 +258,10 @@ kernel void reflex_frame_warp(
             // Deep foreground interior: 100% screen-anchored at matching inv_zoom
             // so foreground and background never exhibit a zoom-scale seam.
             half3 locked_rgb = half3(color_in.sample(lin, uv_zoomed).rgb);
-            if (u.has_ui != 0u && gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
-                const float4 ui = ui_tex.read(gid);
-                if (ui.a >= 0.999999f) {
-                    color_out.write(float4(ui.rgb, 1.0f), gid);
-                    return;
-                }
-                if (ui.a > 0.0f) {
-                    const half ui_a = half(ui.a);
-                    locked_rgb = half3(ui.rgb) * ui_a + locked_rgb * (1.0h - ui_a);
-                }
+            if (ui_semi) {
+                const half4 ui = half4(ui_tex.read(gid));
+                const half ui_a = ui.a;
+                locked_rgb = half3(ui.rgb) * ui_a + locked_rgb * (1.0h - ui_a);
             }
             color_out.write(float4(float3(locked_rgb), 1.0f), gid);
             return;
@@ -265,7 +271,7 @@ kernel void reflex_frame_warp(
             // foreground taps in the 3x3 neighborhood. The foreground layer is
             // screen-anchored, so this is the anti-aliased foreground coverage
             // contribution to be mixed over the warped background below.
-            float3 fg_sum = float3(0.0f);
+            half3 fg_sum = half3(0.0h);
             for (int oy = -1; oy <= 1; ++oy) {
                 for (int ox = -1; ox <= 1; ++ox) {
                     const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
@@ -277,11 +283,11 @@ kernel void reflex_frame_warp(
                     }
                     if (locked) {
                         const float2 quv = (float2(q) + 0.5f) / ddims_f;
-                        fg_sum += color_in.sample(lin, quv).rgb;
+                        fg_sum += half3(color_in.sample(lin, quv).rgb);
                     }
                 }
             }
-            fg_rgb = fg_sum / (float)fg_taps;
+            fg_rgb = fg_sum / half(fg_taps);
             fg_blend_active = true;
         }
     }
@@ -313,29 +319,74 @@ kernel void reflex_frame_warp(
     float2 old_uv = float2((d.x * inv_z) * inv_tan_x, (d.y * inv_z) * inv_tan_y) * 0.5f + 0.5f;
 
     float depth_expected = 0.0f;
+    // v1.2: cache the initial depth texel so the fixed-point solver can
+    // early-exit when its refined UV lands on the same integer depth pixel
+    // (skipping a redundant decode) and the downstream reference read can
+    // reuse it when the resolved lookup stays on that pixel.
+    int2 cached_px = int2(0);
+    float cached_raw = 0.0f;
     if (u.has_depth != 0u && u.has_translation != 0u) {
         const float3 T = float3(u.delta_pos_x, u.delta_pos_y, u.delta_pos_z);
-        const float dz = max(d.z, 1e-4f);
+        const float inv_dz = 1.0f / max(d.z, 1e-4f);
 
         // Initial surface estimate from the rotational projection.
-        float z0 = reflex_decode_depth(reflex_read_depth(depth_in, old_uv), u);
-        float s = (z0 - T.z) / dz;
+        cached_px = clamp(
+            int2(floor(old_uv * ddims_f)),
+            int2(0, 0), ddims - 1);
+        cached_raw = reflex_read_depth_px(depth_in, cached_px, ddims);
+        const float z0 = reflex_decode_depth(cached_raw, u);
+        float s = (z0 - T.z) * inv_dz;
         if (s > 0.0f) {
             // Two fixed-point refinements converge quickly for late-latch deltas.
+            int2 prev_ppx = cached_px;
+            bool solved = false;
             for (int iter = 0; iter < 2; ++iter) {
                 const float3 p = T + s * d;
                 if (p.z <= 1e-4f) break;
-                const float2 puv = float2((p.x / p.z) * inv_tan_x, (p.y / p.z) * inv_tan_y) * 0.5f + 0.5f;
+                const float inv_pz = 1.0f / p.z;
+                const float2 puv = float2(
+                    (p.x * inv_pz) * inv_tan_x,
+                    (p.y * inv_pz) * inv_tan_y) * 0.5f + 0.5f;
                 if (puv.x < -0.25f || puv.x > 1.25f || puv.y < -0.25f || puv.y > 1.25f) break;
-                const float z = reflex_decode_depth(reflex_read_depth(depth_in, puv), u);
-                const float s_new = (z - T.z) / dz;
+                const int2 ppx = clamp(
+                    int2(floor(puv * ddims_f)),
+                    int2(0, 0), ddims - 1);
+                // Same integer texel as the previous surface estimate: the
+                // current s already matches that texel's Z, so puv is the
+                // exact fixed point (skip decode and final reprojection).
+                if (all(ppx == prev_ppx)) {
+                    old_uv = puv;
+                    depth_expected = p.z;
+                    solved = true;
+                    break;
+                }
+                prev_ppx = ppx;
+                const float raw_p = reflex_read_depth_px(depth_in, ppx, ddims);
+                // v1.2: identical raw depth means identical surface Z, so the
+                // fixed-point solve has converged without another decode divide.
+                if (raw_p == cached_raw) {
+                    cached_px = ppx;
+                    old_uv = puv;
+                    depth_expected = p.z;
+                    solved = true;
+                    break;
+                }
+                const float z = reflex_decode_depth(raw_p, u);
+                const float s_new = (z - T.z) * inv_dz;
                 if (!(s_new > 0.0f)) break;
                 s = s_new;
+                cached_px = ppx;
+                cached_raw = raw_p;
             }
-            const float3 p = T + s * d;
-            if (p.z > 1e-4f) {
-                old_uv = float2((p.x / p.z) * inv_tan_x, (p.y / p.z) * inv_tan_y) * 0.5f + 0.5f;
-                depth_expected = p.z;
+            if (!solved) {
+                const float3 p = T + s * d;
+                if (p.z > 1e-4f) {
+                    const float inv_pz = 1.0f / p.z;
+                    old_uv = float2(
+                        (p.x * inv_pz) * inv_tan_x,
+                        (p.y * inv_pz) * inv_tan_y) * 0.5f + 0.5f;
+                    depth_expected = p.z;
+                }
             }
         }
     }
@@ -388,36 +439,64 @@ kernel void reflex_frame_warp(
         }
     } else {
         // Translational reprojection path.
-        const float raw_ref = reflex_read_depth_px(depth_in, cpx, ddims);
-        z_ref = reflex_decode_depth(raw_ref, u);
+        const float raw_ref = all(cpx == cached_px)
+            ? cached_raw
+            : reflex_read_depth_px(depth_in, cpx, ddims);
         bool edge_discontinuity = false;
 
-        // 3x3 depth gradient: fast raw-NDC min/max rejection first; only decode
-        // the two extremes when the neighborhood actually varies in depth.
+        // v1.2 3x3 depth gradient: gather raw-NDC min/max (4 cardinal taps
+        // first, then diagonals) and compare the exact NDC-derived relative
+        // span threshold without ever calling reflex_decode_depth. The
+        // depth-consistency guard is also decoded-free via the linear
+        // denominator: |fn - ze*den_ref| > 0.02*fn. Flat interiors therefore
+        // skip every depth decode divide in the whole translation path.
         if (!oob) {
             float rmin = raw_ref;
             float rmax = raw_ref;
-            for (int oy = -1; oy <= 1; ++oy) {
-                for (int ox = -1; ox <= 1; ++ox) {
-                    if (ox == 0 && oy == 0) continue;
-                    const float rq = reflex_read_depth_px(depth_in, cpx + int2(ox, oy), ddims);
-                    rmin = min(rmin, rq);
-                    rmax = max(rmax, rq);
+            const float rc = reflex_read_depth_px(depth_in, cpx + int2(1, 0), ddims);
+            const float rl = reflex_read_depth_px(depth_in, cpx + int2(-1, 0), ddims);
+            const float rd = reflex_read_depth_px(depth_in, cpx + int2(0, 1), ddims);
+            const float ru = reflex_read_depth_px(depth_in, cpx + int2(0, -1), ddims);
+            rmin = min(rmin, min(min(rc, rl), min(rd, ru)));
+            rmax = max(rmax, max(max(rc, rl), max(rd, ru)));
+            if (rmax - rmin > 1e-5f) {
+                const float r_tr = reflex_read_depth_px(depth_in, cpx + int2(1, -1), ddims);
+                const float r_tl = reflex_read_depth_px(depth_in, cpx + int2(-1, -1), ddims);
+                const float r_br = reflex_read_depth_px(depth_in, cpx + int2(1, 1), ddims);
+                const float r_bl = reflex_read_depth_px(depth_in, cpx + int2(-1, 1), ddims);
+                rmin = min(rmin, min(min(r_tr, r_tl), min(r_br, r_bl)));
+                rmax = max(rmax, max(max(r_tr, r_tl), max(r_br, r_bl)));
+            }
+            const float fn = u.depth_fn;
+            const float cref = clamp(raw_ref, 0.0f, 1.0f);
+            const float den_ref = max(u.depth_c0 + u.depth_c1 * cref, 1e-6f);
+            if (rmax - rmin > 1e-5f) {
+                // z = fn / denom, denom linear in raw NDC. Relative depth span
+                // (zmax - zmin) / z_ref > 0.035 becomes the division-free
+                // comparison (dhi - dlo) * den_ref > 0.035 * dlo * dhi.
+                const float cmin = clamp(rmin, 0.0f, 1.0f);
+                const float cmax = clamp(rmax, 0.0f, 1.0f);
+                const float den_a = max(u.depth_c0 + u.depth_c1 * cmin, 1e-6f);
+                const float den_b = max(u.depth_c0 + u.depth_c1 * cmax, 1e-6f);
+                const float dlo = min(den_a, den_b);
+                const float dhi = max(den_a, den_b);
+                const float span_rhs = 0.035f * dlo * dhi;
+                if (fn >= 1e-4f * den_ref) {
+                    edge_discontinuity = ((dhi - dlo) * den_ref > span_rhs);
+                } else {
+                    edge_discontinuity = (fn * (dhi - dlo) > 1e-4f * span_rhs);
                 }
             }
-            if (rmax - rmin > 1e-5f) {
-                const float za = reflex_decode_depth(rmin, u);
-                const float zb = reflex_decode_depth(rmax, u);
-                const float zmin = min(za, zb);
-                const float zmax = max(za, zb);
-                const float span = (zmax - zmin) / max(z_ref, 1e-4f);
-                edge_discontinuity = (span > 0.035f);
-            }
-            if (depth_expected > 1e-4f &&
-                fabs(z_ref - depth_expected) > 0.02f * max(z_ref, 1e-4f)) {
-                // Fixed-point solve landed in an occluded/disoccluded region:
-                // resolve the surface with the 3x3 hypothesis search below.
-                edge_discontinuity = true;
+            if (depth_expected > 1e-4f) {
+                const float zdiff_num = fabs(fn - depth_expected * den_ref);
+                const bool depth_mismatch = (fn >= 1e-4f * den_ref)
+                    ? (zdiff_num > 0.02f * fn)
+                    : (zdiff_num > 0.02f * 1e-4f * den_ref);
+                if (depth_mismatch) {
+                    // Fixed-point solve landed in an occluded/disoccluded region:
+                    // resolve the surface with the 3x3 hypothesis search below.
+                    edge_discontinuity = true;
+                }
             }
         }
 
@@ -486,7 +565,8 @@ kernel void reflex_frame_warp(
             if (found) {
                 old_uv = best_uv;
                 z_ref = best_z;
-                edge_discontinuity = true;
+            } else {
+                z_ref = reflex_decode_depth(raw_ref, u);
             }
 
             // Bilateral 3x3 colour gather around the resolved old-frame sample:
@@ -549,30 +629,24 @@ kernel void reflex_frame_warp(
         c = float4(float3(acc * half(feather)), 1.0f);
     }
 
-    float3 rgb = c.rgb;
+    // v1.2: half-precision final colour blend & UI compositing.
+    half3 rgb = half3(c.rgb);
 
     // v0.8 soft 2-pixel silhouette feathering on the foreground/background boundary.
     if (fg_blend_active) {
-        rgb = fg_rgb * fg_alpha + rgb * (1.0f - fg_alpha);
+        const half fg_a = half(fg_alpha);
+        rgb = fg_rgb * fg_a + rgb * (1.0h - fg_a);
     }
 
-    // Crisp HUD/reticle/minimap overlay: 1:1 screen-space read AFTER the warp.
-    if (u.has_ui != 0u) {
-        if (gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
-            const float4 ui = ui_tex.read(gid);
-            if (ui.a >= 0.999999f) {
-                color_out.write(float4(ui.rgb, 1.0f), gid);
-                return;
-            }
-            if (ui.a > 0.0f) {
-                const half ui_a = half(ui.a);
-                const half3 blended = half3(ui.rgb) * ui_a + half3(rgb) * (1.0h - ui_a);
-                rgb = float3(blended);
-            }
-        }
+    // Crisp HUD/reticle/minimap overlay: 1:1 screen-space composite AFTER the
+    // warp (opaque pixels returned at the top; semi-transparent reused here).
+    if (ui_semi) {
+        const half4 ui = half4(ui_tex.read(gid));
+        const half ui_a = ui.a;
+        rgb = half3(ui.rgb) * ui_a + rgb * (1.0h - ui_a);
     }
 
-    color_out.write(float4(rgb, 1.0f), gid);
+    color_out.write(float4(float3(rgb), 1.0f), gid);
 }
 
 // ---------------------------------------------------------------------------
@@ -587,6 +661,7 @@ kernel void reflex_frame_warp(
 // a depth texture is supplied.
 // ---------------------------------------------------------------------------
 #define REFLEX_MV_MAX_SAMPLES 576u
+#define REFLEX_MV_SIMD_GROUPS 18u
 
 struct ReflexMvUniforms {
     uint width;
@@ -599,8 +674,8 @@ struct ReflexMvUniforms {
     float aspect;
     uint has_depth;
     uint depth_reversed_z;
-    uint pad0;
-    uint pad1;
+    float tan_half_fov_x;
+    float tan_half_fov_y;
 };
 
 struct ReflexMvResult {
@@ -620,30 +695,47 @@ static inline float reflex_wrap_pi(float a) {
     return a - 6.28318530718f * floor((a + 3.14159265359f) / 6.28318530718f);
 }
 
-static inline void reflex_reduce_f4_tg(
-    threadgroup float4 *a,
+// v1.2: two-stage SIMD-group reduction. Stage 1 sums within each 32-lane
+// SIMD group via simd_sum; lane 0 of each of the 18 groups stores one partial
+// slot; after a single barrier thread 0 accumulates the 18 slots. One barrier
+// per reduction instead of the previous 10-barrier scalar tree loop.
+static inline float4 reflex_reduce_f4_tg(
+    float4 v,
     uint tid,
-    uint n
+    uint lane,
+    uint sg,
+    threadgroup float4 *slots
 ) {
-    for (uint stride = 1u; stride < n; stride <<= 1) {
-        if ((tid & ((stride << 1) - 1u)) == 0u && tid + stride < n) {
-            a[tid] = a[tid] + a[tid + stride];
+    const float4 s = float4(
+        simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w));
+    if (lane == 0u) slots[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float4 total = float4(0.0f);
+    if (tid == 0u) {
+        for (uint i = 0u; i < REFLEX_MV_SIMD_GROUPS; ++i) {
+            total += slots[i];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    return total;
 }
 
-static inline void reflex_reduce_f1_tg(
-    threadgroup float *a,
+static inline float reflex_reduce_f1_tg(
+    float v,
     uint tid,
-    uint n
+    uint lane,
+    uint sg,
+    threadgroup float *slots
 ) {
-    for (uint stride = 1u; stride < n; stride <<= 1) {
-        if ((tid & ((stride << 1) - 1u)) == 0u && tid + stride < n) {
-            a[tid] = a[tid] + a[tid + stride];
+    const float s = simd_sum(v);
+    if (lane == 0u) slots[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    if (tid == 0u) {
+        for (uint i = 0u; i < REFLEX_MV_SIMD_GROUPS; ++i) {
+            total += slots[i];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    return total;
 }
 
 kernel void reflex_estimate_camera_mv(
@@ -651,14 +743,15 @@ kernel void reflex_estimate_camera_mv(
     texture2d<float, access::read> depth_tex [[texture(1)]],
     constant ReflexMvUniforms &u [[buffer(0)]],
     device ReflexMvResult *out [[buffer(1)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint2 gid [[thread_position_in_grid]],
+    uint lane_id [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
-    threadgroup float2 s_mv[REFLEX_MV_MAX_SAMPLES];
     threadgroup float2 s_ang[REFLEX_MV_MAX_SAMPLES];
     // Nearness >= 0 for valid samples; negative marks an invalid sample.
     threadgroup float s_nearness[REFLEX_MV_MAX_SAMPLES];
-    threadgroup float4 s_red[REFLEX_MV_MAX_SAMPLES];
-    threadgroup float s_red1[REFLEX_MV_MAX_SAMPLES];
+    threadgroup float4 s_red[REFLEX_MV_SIMD_GROUPS];
+    threadgroup float s_red1[REFLEX_MV_SIMD_GROUPS];
     threadgroup atomic_uint s_hist[256];
     threadgroup atomic_uint s_center_hist[256];
     threadgroup atomic_uint s_center_count;
@@ -670,6 +763,12 @@ kernel void reflex_estimate_camera_mv(
     if (tid < 256u) {
         atomic_store_explicit(&s_hist[tid], 0u, memory_order_relaxed);
         atomic_store_explicit(&s_center_hist[tid], 0u, memory_order_relaxed);
+    }
+    // v1.2: zero all 18 SIMD-group reduction slots (keeps unused slots at zero
+    // if a target GPU's simdgroup width exceeds 32).
+    if (tid < REFLEX_MV_SIMD_GROUPS) {
+        s_red[tid] = float4(0.0f);
+        s_red1[tid] = 0.0f;
     }
     if (tid == 0u) {
         atomic_store_explicit(&s_center_count, 0u, memory_order_relaxed);
@@ -709,8 +808,9 @@ kernel void reflex_estimate_camera_mv(
     }
 
     // Per-sample exact rotation from this pixel's screen ray to its old ray.
-    const float tan_y = tan(u.fov_y_rad * 0.5f);
-    const float tan_x = tan_y * u.aspect;
+    // v1.2: host-precomputed tangents (zero per-thread tan()).
+    const float tan_y = u.tan_half_fov_y;
+    const float tan_x = u.tan_half_fov_x;
     const float2 cur_uv = uv;
     const float2 old_uv = cur_uv + mv;
     const float2 ndc_cur = cur_uv * 2.0f - 1.0f;
@@ -728,7 +828,6 @@ kernel void reflex_estimate_camera_mv(
 
     const bool valid_base = isfinite(mv.x) && isfinite(mv.y) &&
                             isfinite(yaw) && isfinite(pitch) && depth_ok;
-    s_mv[tid] = mv;
     s_ang[tid] = float2(yaw, pitch);
     s_nearness[tid] = valid_base ? nearness : -1.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -821,17 +920,18 @@ kernel void reflex_estimate_camera_mv(
     // Pass 1: mean/variance of depth-filtered samples (parallel reduction).
     const bool base_valid = s_nearness[tid] >= 0.0f &&
                             (!u.has_depth || s_nearness[tid] <= depth_threshold);
-    s_red[tid] = base_valid
+    const float4 red_v = base_valid
         ? float4(mv.x, mv.y, mv.x * mv.x, mv.y * mv.y)
         : float4(0.0f);
-    s_red1[tid] = base_valid ? 1.0f : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    reflex_reduce_f4_tg(s_red, tid, total);
-    reflex_reduce_f1_tg(s_red1, tid, total);
+    const float red1_v = base_valid ? 1.0f : 0.0f;
+    const float4 sums1 = reflex_reduce_f4_tg(
+        red_v, tid, lane_id, simd_id, s_red);
+    const float sumc1 = reflex_reduce_f1_tg(
+        red1_v, tid, lane_id, simd_id, s_red1);
 
     if (tid == 0u) {
-        const float4 sums = s_red[0];
-        const uint base_count = (uint)round(s_red1[0]);
+        const float4 sums = sums1;
+        const uint base_count = (uint)round(sumc1);
         if (base_count > 0u) {
             const float inv_base = 1.0f / (float)base_count;
             const float base_u = sums.x * inv_base;
@@ -861,15 +961,18 @@ kernel void reflex_estimate_camera_mv(
                       fabs(mv.x - base_u) <= thresh_u &&
                       fabs(mv.y - base_v) <= thresh_v;
     const float2 ang = s_ang[tid];
-    s_red[tid] = keep ? float4(mv.x, mv.y, ang.x, ang.y) : float4(0.0f);
-    s_red1[tid] = keep ? 1.0f : 0.0f;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    reflex_reduce_f4_tg(s_red, tid, total);
-    reflex_reduce_f1_tg(s_red1, tid, total);
+    const float4 red_v2 = keep
+        ? float4(mv.x, mv.y, ang.x, ang.y)
+        : float4(0.0f);
+    const float red1_v2 = keep ? 1.0f : 0.0f;
+    const float4 sums2 = reflex_reduce_f4_tg(
+        red_v2, tid, lane_id, simd_id, s_red);
+    const float sumc2 = reflex_reduce_f1_tg(
+        red1_v2, tid, lane_id, simd_id, s_red1);
 
     if (tid == 0u) {
-        const float4 sums = s_red[0];
-        const uint kept = (uint)round(s_red1[0]);
+        const float4 sums = sums2;
+        const uint kept = (uint)round(sumc2);
         float out_du = base_u;
         float out_dv = base_v;
         float out_yaw = 0.0f;

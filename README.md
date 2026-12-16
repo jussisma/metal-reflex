@@ -1,8 +1,8 @@
-# metal-reflex v1.1.0 — Low-Latency Pacing & Late-Latch Camera Frame Warp for Apple Metal
+# metal-reflex v1.2.0 — Low-Latency Pacing & Late-Latch Camera Frame Warp for Apple Metal
 
 Engine-agnostic, zero-dependency low-latency library for Apple Metal written in C11 / Objective-C / MSL 3.2. It ships as a universal binary (`arm64 + x86_64`) with the MSL 3.2 warp + camera-estimator shader embedded directly into `libmetal_reflex.dylib`, so it is safe to `dlopen` from native ARM64 renderers and Rosetta x86_64 bridges.
 
-**v1.1.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame, Reflex 2 warps the final frame with depth/UI/foreground protection in **`0.096 ms`** (`< 0.10 ms` @ 1080p via an `18×18` cooperative SRAM FG-lock tile, host-precomputed NDC cutoff, and pure-rotation fast path — **2.4×–4.5× faster** than `v1.0.0`), the **MV+Depth character-only foreground lock** keeps near road/ground planes warping continuously (`58.26 dB` vs `20.93 dB`, zero character mismatches/leaks), and the coupled `x10` extrapolation residual warp runs at **`0.038 ms` median per warp** (`30 → 300 FPS` zero-holdback).
+**v1.2.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame, Reflex 2 warps the final frame with depth/UI/foreground protection in **`0.096–0.097 ms`** (`< 0.10 ms` @ 1080p via an `18×18` cooperative SRAM FG-lock tile, early opaque-UI return, division-free NDC depth checks, and pure-rotation fast path), the SIMD MV camera estimator runs in **`0.0175 ms`**, the **MV+Depth character/vehicle-only foreground lock** keeps near road and oncoming traffic warping continuously (`57.69–58.33 dB` vs `14.53–20.93 dB`, zero mismatches/leaks), and the coupled `x10` extrapolation residual warp runs at **`0.038–0.041 ms` median per warp** (`30 → 300 FPS` zero-holdback).
 
 ## Capabilities
 
@@ -30,7 +30,7 @@ Engine-agnostic, zero-dependency low-latency library for Apple Metal written in 
 
 ## Measured benchmarks — Apple M4 Max, 1080p
 
-All numbers below come from the strict `make clean && make test && make bench` v1.1.0 run on Apple M4 Max (headless, macOS, 17/17 PASS). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
+All numbers below come from the strict `make clean && make test && make bench` v1.2.0 run on Apple M4 Max (headless, macOS, 18/18 PASS). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
 
 ### Reflex 1 — mode sweep (`make test`, 40 frames)
 
@@ -48,14 +48,15 @@ All numbers below come from the strict `make clean && make test && make bench` v
 | Check | GPU / result |
 |---|---|
 | Rotational warp | **0.059 ms** avg (max 0.060); PSNR **22.97 → 57.21 dB** (+34.24) |
-| Depth+UI 3D warp | **0.189 ms**; world PSNR **56.72 dB** (+45.28 over 11.44 unwarped); opaque UI **110,304 px, 0 mismatches** |
+| Depth+UI 3D warp | **0.129 ms** (`v1.1: 0.190 ms`, **−32 %**); world PSNR **56.73 dB** (+45.29 over 11.44 unwarped); opaque UI **110,304 px, 0 mismatches** |
 | Foreground-protected warp | **0.092 ms**; 1,899,322 bg px, **27** silhouette tolerance leaks, fg interior **99.00 dB** |
 | 3rd-person anchored + 2px feather | **0.104 ms** (`v1.0: 0.243 ms`); **0** interior mismatches, **0** bg leaks, bg PSNR **46.99 dB**, 1356/1356 boundary px feathered |
 | v0.9 auto foreground-lock warp | **0.099 ms** (`v1.0: 0.207 ms`); auto cutoff **2.4985 m** from `2.0 m` character / `20.0 m` bg; **0/182,299** interior mismatches, **0** leaks, bg PSNR **57.57 dB** |
-| **v1.0/v1.1 MV+Depth character-only lock (sloped road)** | **0.096 ms** median (max `0.097`, **2.4×–4.5× faster**); depth-only road PSNR **20.93 dB** → MV+Depth **58.26 dB**; char interior **0/134,848** mismatches; **0** leaks; `470,918` transition-band pixels |
+| **v1.0/v1.1 MV+Depth character-only lock (sloped road)** | **0.096 ms** median (max `0.097`, **2.4×–4.5× faster**); depth-only road PSNR **20.93 dB** → MV+Depth **58.33 dB**; char interior **0/134,848** mismatches; **0** leaks; `470,918` transition-band pixels |
+| **v1.2 MV+Depth driving scene (car + sloped road + oncoming traffic)** | **0.097 ms** median (max `0.099`); depth-only near PSNR **14.53 dB** → MV+Depth **57.69 dB** (**+43.16 dB**); player car **0/174,265** mismatches; **0** leaks |
 | **v1.0 idle overscan release** | peak **1.0464×** → after `1.0 s` zero input **1.0000×** (stats `1.0000×`, monotonic) |
 | MFG residual `t = 0.50` | **23.32 → 56.47 dB** (+33.15) |
-| MV camera estimator | **0.0223 ms** median; yaw **2.500°** / pitch **-1.500°**, **0.00 %** error; async poll **0.00 %** |
+| MV camera estimator (v1.2 SIMD) | **0.0175 ms** median (`v1.1: 0.0225 ms`, **−22 %**); yaw **2.500°** / pitch **-1.500°**, **0.00 %** error; async poll **0.00 %** |
 | Online gain calibration (20 frames) | learned **-2.4010 / +1.6002** vs true `-2.40 / +1.60` (0.04 % / 0.01 %), confidence **0.946** |
 | Continuous warp `t=0.25..1.0` | **0 backward steps**, **0.00000°** max jitter |
 | Lead-buffer zero-jitter control law | calib err **0.00 %**, locked; max backward jump **0.0390°**; onset **16.7 ms**; max overscan **1.0200×**; rest warp **0.0000°** |

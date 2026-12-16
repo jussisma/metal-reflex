@@ -588,3 +588,24 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 - **Test 15 (`Coupled x10 Residual + FG-Lock`):** **`0.093 ms`** (down from `0.223–0.382 ms`), `0/106,320` mismatches, `3.333 ms` reversal.
 - **Test 14 (`3rd-Person FG-Lock + 2px Feather`):** **`0.104 ms`** (down from `0.243–0.397 ms`), `0` mismatches, `46.99 dB` bg.
 - **`make bench` (`30 → 300 FPS x10`):** GPU/warp median **`0.038 ms`** (max `0.041 ms`, **2.45× faster** than `0.093 ms` — all 10 warps per real frame now cost `< 1 ms` total!).
+
+
+---
+
+## 2026-12-16 — v1.2.0: Early Opaque-UI Return, Division-Free 3D Depth Span, SIMD MV Estimator & Driving Scene Gate
+
+**Changes**
+
+1. **Version bump:** `1.2.0` (`METAL_REFLEX_VERSION_MINOR 2`, `"1.2.0"`), public C ABI unchanged.
+2. **3D Depth+UI Warp speedup:** early opaque-UI return before ray/depth/color work, texel-reuse early-exit in the fixed-point translation solver, division-free raw-NDC 3×3 depth-span and consistency checks (zero depth decodes on flat interiors), host-precomputed depth coefficients, and `half3`/`half4` final compositing.
+3. **SIMD MV camera estimator:** replaced 10-barrier scalar tree reductions with `simd_sum` + 18-slot threadgroup reduction (1 barrier per reduction) and host-passed `tan_half_fov_x/y`.
+4. **New Test 18 (`3rd-Person High-Speed Driving Scene`):** 1080p anchored player car (`2.6 m`, `0 px/f`) + sloped road (`1.8 → 35 m`, `45 px/f`) + oncoming fast traffic (`3.0 m`, `70 px/f`).
+5. **Docs:** added [ADR-009](ADR/ADR-009-early-ui-division-free-3d-simd-mv-and-driving-gate.md) and updated `README.md`.
+
+**Measurements (`make clean && make test && make bench`, STRICT — Apple M4 Max, 1080p, universal `x86_64 arm64`)**
+
+- **ALL 18/18 GPU tests PASS** (0 warnings under `-Wall -Wextra -Werror`).
+- **Test 2 (`Depth+UI 3D Warp`):** **`0.129 ms`** (down from `0.190 ms`, **−32.1 %**), `56.73 dB`, `0/110,304` UI mismatches.
+- **Test 9 (`MV Camera Estimator`):** **`0.0175 ms`** (down from `0.0225 ms`, **−22.2 %**), `0.00%` yaw/pitch error.
+- **Test 18 (`Driving Scene`):** **`0.097 ms`** median (max `0.099 ms`), depth-only **`14.53 dB`** → MV+Depth **`57.69 dB`** (`+43.16 dB`), **`0/174,265`** player car mismatches, **`0`** leaks.
+- **`make bench`:** `depth+3D warp pass = 0.0827 ms`, `x10` residual warp `0.041 ms` median.
