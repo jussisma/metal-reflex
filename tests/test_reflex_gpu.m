@@ -123,6 +123,16 @@ static float ndc_depth_from_z(float z, float n, float f, bool reversed) {
     return (f - f * n / z) / (f - n);
 }
 
+static double shape_stick_ref(double x, double dz, double gamma) {
+    if (dz <= 0.0 && gamma == 1.0) return x;
+    double ax = fabs(x);
+    if (ax <= dz) return 0.0;
+    double u = (ax - dz) / fmax(1.0 - dz, 1e-9);
+    if (u > 1.0) u = 1.0;
+    double p = pow(u, gamma);
+    return (x < 0.0) ? -p : p;
+}
+
 static int cmp_double(const void *a, const void *b) {
     double x = *(const double *)a;
     double y = *(const double *)b;
@@ -3272,6 +3282,140 @@ int main(void) {
             free(md18_cpu);
         }
 
+        // --- Test 19 (v1.3): Online Nonlinear Gamepad Curve Calibration (gamma=2.0, dz=0.10) ---
+        {
+            MetalReflexConfig ncfg = {
+                .max_frames_in_flight = 1,
+                .safety_margin_ms = 0.75,
+                .ema_alpha = 0.25,
+                .enable_frame_warp = false,
+                .target_fps = 0.0,
+            };
+            MetalReflexContext *nctx =
+                metal_reflex_create((__bridge void *)device, &ncfg);
+            if (!nctx) {
+                fprintf(stderr, "FAIL: Test 19 context create\n");
+                return 22;
+            }
+            const float true_dz19 = 0.10f;
+            const float true_gamma19 = 2.0f;
+            const float true_gain19 = -3.0f;
+            const float defs19[4] = { 0.30f, 0.50f, 0.75f, 0.95f };
+            const double dt19 = 1.0 / 30.0;
+            double lin_sum_ox = 0.0, lin_sum_xx = 0.0;
+            for (int f = 0; f < 24; ++f) {
+                const float x = defs19[f % 4];
+                const double u = fmax(0.0, ((double)x - (double)true_dz19) /
+                                            (1.0 - (double)true_dz19));
+                const double true_omega = (double)true_gain19 * pow(u, (double)true_gamma19);
+                lin_sum_ox += true_omega * (double)x;
+                lin_sum_xx += (double)x * (double)x;
+                const float measured_yaw = (float)(true_omega * dt19);
+                metal_reflex_feed_camera_observation(
+                    nctx, x, 0.0f, measured_yaw, 0.0f, dt19);
+            }
+            MetalReflexStats nst19;
+            metal_reflex_get_stats(nctx, &nst19);
+            const double lin_gain19 = lin_sum_ox / lin_sum_xx;
+            const float pts19[3] = { 0.35f, 0.65f, 0.95f };
+            double nonlin_err19[3] = { 0.0, 0.0, 0.0 };
+            double lin_err19[3] = { 0.0, 0.0, 0.0 };
+            bool velocity_ok19 = true;
+            for (int p = 0; p < 3; ++p) {
+                const double x = (double)pts19[p];
+                const double u = fmax(0.0, (x - (double)true_dz19) /
+                                            (1.0 - (double)true_dz19));
+                const double true_omega = (double)true_gain19 * pow(u, (double)true_gamma19);
+                const double shaped = shape_stick_ref(
+                    x, (double)nst19.learned_stick_deadzone,
+                    (double)nst19.learned_stick_gamma);
+                const double pred_omega = (double)nst19.learned_gain_yaw * shaped;
+                nonlin_err19[p] = fabs(pred_omega - true_omega) / fabs(true_omega);
+                lin_err19[p] = fabs(lin_gain19 * x - true_omega) / fabs(true_omega);
+                if (!(nonlin_err19[p] < 0.08)) velocity_ok19 = false;
+            }
+
+            // End-to-end consistency: continuous and extrapolation residual
+            // warps must integrate the same learned nonlinear stick curve.
+            double max_cont_err19 = 0.0;
+            double max_extrap_err19 = 0.0;
+            const float max_warp19 = 3.5f * (float)M_PI / 180.0f;
+            const float max_res19 = 2.0f * (float)M_PI / 180.0f;
+            const double conf19 = (double)nst19.camera_gain_confidence;
+            for (int p = 0; p < 3; ++p) {
+                const double base_t = 10.0 + 5.0 * (double)p;
+                const float x = pts19[p];
+                metal_reflex_record_live_input(nctx, x, 0.0f, base_t);
+                metal_reflex_record_live_input(nctx, x, 0.0f, base_t + 0.01);
+                const double shaped = shape_stick_ref(
+                    (double)x, (double)nst19.learned_stick_deadzone,
+                    (double)nst19.learned_stick_gamma);
+                const double live_yaw =
+                    (double)nst19.learned_gain_yaw * shaped * 0.01 * conf19;
+                MetalReflexWarpParams cwp19;
+                if (!metal_reflex_compute_continuous_warp(
+                        nctx, base_t, base_t + 0.01, W, H, fov_y,
+                        (float)W / (float)H, &cwp19)) {
+                    fprintf(stderr, "FAIL: Test 19 continuous warp\n");
+                    metal_reflex_destroy(nctx);
+                    return 22;
+                }
+                const double exp_cont =
+                    conf19 * (double)max_warp19 *
+                    tanh(((double)nst19.learned_gain_yaw * shaped * 0.01) /
+                         (double)max_warp19);
+                const double cont_err = fabs((double)cwp19.delta_yaw_rad - exp_cont);
+                if (cont_err > max_cont_err19) max_cont_err19 = cont_err;
+
+                MetalReflexExtrapWarpInput ei19;
+                memset(&ei19, 0, sizeof(ei19));
+                ei19.width = W; ei19.height = H;
+                ei19.fov_y_rad = fov_y; ei19.aspect = (float)W / (float)H;
+                ei19.alpha = 0.5f;
+                ei19.extrap_obs_yaw_rad = 0.0f;
+                ei19.extrap_obs_pitch_rad = 0.0f;
+                ei19.use_context_input = true;
+                ei19.frame_render_time_s = base_t;
+                ei19.present_time_s = base_t + 0.01;
+                MetalReflexWarpParams ewp19;
+                if (!metal_reflex_compute_extrap_residual_warp(
+                        nctx, &ei19, &ewp19)) {
+                    fprintf(stderr, "FAIL: Test 19 extrap residual warp\n");
+                    metal_reflex_destroy(nctx);
+                    return 22;
+                }
+                const double exp_extrap =
+                    (double)max_res19 * tanh(live_yaw / (double)max_res19);
+                const double extrap_err = fabs((double)ewp19.delta_yaw_rad - exp_extrap);
+                if (extrap_err > max_extrap_err19) max_extrap_err19 = extrap_err;
+            }
+
+            printf("  [v1.3 Online Nonlinear Stick Curve 24 frames] learned gamma=%.4f (true %.2f) dz=%.4f (true %.2f) gain=%.4f (true %.2f) | vel_err@[0.35,0.65,0.95]=[%.2f%%, %.2f%%, %.2f%%] linear_err@0.35=%.2f%% (%.2fx better) | curve warp max_err=%.2e/%.2e rad\n",
+                   (double)nst19.learned_stick_gamma, (double)true_gamma19,
+                   (double)nst19.learned_stick_deadzone, (double)true_dz19,
+                   (double)nst19.learned_gain_yaw, (double)true_gain19,
+                   nonlin_err19[0] * 100.0, nonlin_err19[1] * 100.0,
+                   nonlin_err19[2] * 100.0, lin_err19[0] * 100.0,
+                   nonlin_err19[0] > 1e-9 ? lin_err19[0] / nonlin_err19[0] : 999.0,
+                   max_cont_err19, max_extrap_err19);
+            if (!velocity_ok19 ||
+                !(nst19.learned_stick_gamma >= 1.8f && nst19.learned_stick_gamma <= 2.2f) ||
+                !(nst19.learned_stick_deadzone >= 0.08f && nst19.learned_stick_deadzone <= 0.12f) ||
+                !(fabs((double)nst19.learned_gain_yaw - (double)true_gain19) < 0.10) ||
+                !(nonlin_err19[0] * 3.0 < lin_err19[0]) ||
+                !(max_cont_err19 < 1e-4) || !(max_extrap_err19 < 1e-4)) {
+                fprintf(stderr, "FAIL: Test 19 nonlinear stick calibration failed (gamma=%.4f dz=%.4f gain=%.4f err035=%.2f%% lin035=%.2f%% cont=%.2e extrap=%.2e)\n",
+                        (double)nst19.learned_stick_gamma,
+                        (double)nst19.learned_stick_deadzone,
+                        (double)nst19.learned_gain_yaw,
+                        nonlin_err19[0] * 100.0, lin_err19[0] * 100.0,
+                        max_cont_err19, max_extrap_err19);
+                metal_reflex_destroy(nctx);
+                return 22;
+            }
+            metal_reflex_destroy(nctx);
+        }
+
         metal_reflex_destroy(ctx);
         free(old_cpu);
         free(gt_cpu);
@@ -3280,7 +3424,7 @@ int main(void) {
         free(gt_plane);
         free(ui_cpu);
         free(depth_cpu);
-        printf("ALL metal-reflex GPU TESTS PASSED!\n");
+        printf("ALL metal-reflex GPU TESTS PASSED! (19/19)\n");
         return 0;
     }
 }

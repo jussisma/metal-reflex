@@ -1,8 +1,8 @@
-# metal-reflex v1.2.0 — Low-Latency Pacing & Late-Latch Camera Frame Warp for Apple Metal
+# metal-reflex v1.3.0 — Low-Latency Pacing & Late-Latch Camera Frame Warp for Apple Metal
 
 Engine-agnostic, zero-dependency low-latency library for Apple Metal written in C11 / Objective-C / MSL 3.2. It ships as a universal binary (`arm64 + x86_64`) with the MSL 3.2 warp + camera-estimator shader embedded directly into `libmetal_reflex.dylib`, so it is safe to `dlopen` from native ARM64 renderers and Rosetta x86_64 bridges.
 
-**v1.2.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame, Reflex 2 warps the final frame with depth/UI/foreground protection in **`0.096–0.097 ms`** (`< 0.10 ms` @ 1080p via an `18×18` cooperative SRAM FG-lock tile, early opaque-UI return, division-free NDC depth checks, and pure-rotation fast path), the SIMD MV camera estimator runs in **`0.0175 ms`**, the **MV+Depth character/vehicle-only foreground lock** keeps near road and oncoming traffic warping continuously (`57.69–58.33 dB` vs `14.53–20.93 dB`, zero mismatches/leaks), and the coupled `x10` extrapolation residual warp runs at **`0.038–0.041 ms` median per warp** (`30 → 300 FPS` zero-holdback).
+**v1.3.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame, Reflex 2 compiles dead-code-eliminated `MTLFunctionConstantValues` PSO variants (`0.0641 ms` 3D depth warp, **`0.018 ms` median per `x10` residual warp** = `0.18 ms` total for 300 FPS!), the SIMD MV camera estimator runs in **`0.0175 ms`**, online **nonlinear gamepad stick calibration (`deadzone + gamma`)** achieves **`0.00%` fine-aim velocity error** on console curves (vs `239.8%` linear), and the **MV+Depth character/vehicle-only foreground lock** keeps near road and oncoming traffic warping continuously (`57.69–58.33 dB`, zero mismatches/leaks).
 
 ## Capabilities
 
@@ -30,7 +30,7 @@ Engine-agnostic, zero-dependency low-latency library for Apple Metal written in 
 
 ## Measured benchmarks — Apple M4 Max, 1080p
 
-All numbers below come from the strict `make clean && make test && make bench` v1.2.0 run on Apple M4 Max (headless, macOS, 18/18 PASS). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
+All numbers below come from the strict `make clean && make test && make bench` v1.3.0 run on Apple M4 Max (headless, macOS, 19/19 PASS). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
 
 ### Reflex 1 — mode sweep (`make test`, 40 frames)
 
@@ -58,6 +58,7 @@ All numbers below come from the strict `make clean && make test && make bench` v
 | MFG residual `t = 0.50` | **23.32 → 56.47 dB** (+33.15) |
 | MV camera estimator (v1.2 SIMD) | **0.0175 ms** median (`v1.1: 0.0225 ms`, **−22 %**); yaw **2.500°** / pitch **-1.500°**, **0.00 %** error; async poll **0.00 %** |
 | Online gain calibration (20 frames) | learned **-2.4010 / +1.6002** vs true `-2.40 / +1.60` (0.04 % / 0.01 %), confidence **0.946** |
+| **v1.3 Nonlinear stick curve (24 frames)** | learned **`gamma=2.0000`, `dz=0.1000`, `gain=-3.0000`**; vel err `@[0.35, 0.65, 0.95]` = **`0.00% / 0.00% / 0.00%`** (vs `239.8%` linear at `0.35`) |
 | Continuous warp `t=0.25..1.0` | **0 backward steps**, **0.00000°** max jitter |
 | Lead-buffer zero-jitter control law | calib err **0.00 %**, locked; max backward jump **0.0390°**; onset **16.7 ms**; max overscan **1.0200×**; rest warp **0.0000°** |
 | MFG + Reflex 2 `x4` cadence (30→120 FPS) | real interval **33.94 ms** avg (target 33.33); 21 warps; **0** UI mismatches; GPU median **0.101–0.104 ms**; PSNR **54.93–55.48 dB** |
@@ -89,8 +90,8 @@ All numbers below come from the strict `make clean && make test && make bench` v
 
 | Metric | Result |
 |---|---|
-| Subframe interval avg (min / max) | **3.347 ms** (2.928 / 3.739 ms) |
-| GPU per residual warp median (max) | **0.038 ms** (0.041 ms, **2.45× faster** than `v1.0.0`) |
+| Subframe interval avg (min / max) | **3.348 ms** (2.917 / 3.750 ms) |
+| GPU per residual warp median (max) | **0.018 ms** (0.020 ms, **5.17× faster** than `v1.0.0`, PSO-specialized!) |
 | Steady-turn residual | **0.00000°** |
 | Sudden-stop overshoot | **0.01275°** |
 | Hard-reversal response | **3.333 ms** (one subframe) |

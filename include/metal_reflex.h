@@ -9,9 +9,9 @@ extern "C" {
 #endif
 
 #define METAL_REFLEX_VERSION_MAJOR 1
-#define METAL_REFLEX_VERSION_MINOR 2
+#define METAL_REFLEX_VERSION_MINOR 3
 #define METAL_REFLEX_VERSION_PATCH 0
-#define METAL_REFLEX_VERSION_STRING "1.2.0"
+#define METAL_REFLEX_VERSION_STRING "1.3.0"
 
 typedef struct MetalReflexContext MetalReflexContext;
 
@@ -112,6 +112,10 @@ typedef struct MetalReflexStats {
     // --- v0.8 extensions: automatic foreground-lock depth suggestion ---
     float suggested_fg_lock_ndc;     // NDC depth cutoff suggested by the MV estimator (0 = none)
     float suggested_fg_lock_depth_m; // View-space meters cutoff decoded via helper (0 = none)
+
+    // --- v1.3 extensions: online nonlinear gamepad stick response curve ---
+    float learned_stick_gamma;    // Stick response exponent in [1.0, 2.6] (1.0 = linear)
+    float learned_stick_deadzone; // Stick deadzone in [0.0, 0.16] (0.0 = none)
 } MetalReflexStats;
 
 // v0.3: Inputs for metal_reflex_compute_mfg_residual_warp().

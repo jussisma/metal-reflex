@@ -609,3 +609,23 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 - **Test 9 (`MV Camera Estimator`):** **`0.0175 ms`** (down from `0.0225 ms`, **−22.2 %**), `0.00%` yaw/pitch error.
 - **Test 18 (`Driving Scene`):** **`0.097 ms`** median (max `0.099 ms`), depth-only **`14.53 dB`** → MV+Depth **`57.69 dB`** (`+43.16 dB`), **`0/174,265`** player car mismatches, **`0`** leaks.
 - **`make bench`:** `depth+3D warp pass = 0.0827 ms`, `x10` residual warp `0.041 ms` median.
+
+
+---
+
+## 2026-12-16 — v1.3.0: `MTLFunctionConstantValues` PSO Specialization (`0.018 ms` x10) & Online Nonlinear Gamepad Stick Curve
+
+**Changes**
+
+1. **Version bump:** `1.3.0` (`METAL_REFLEX_VERSION_MINOR 3`, `"1.3.0"`); appended optional trailing `learned_stick_gamma` and `learned_stick_deadzone` to `MetalReflexStats`.
+2. **5-bit `MTLFunctionConstantValues` PSO specialization (`pso_warp_variants[32]`):** compile-time dead-code elimination for `FC_HAS_TRANSLATION`, `FC_HAS_DEPTH`, `FC_HAS_FG_LOCK`, `FC_HAS_MV`, `FC_HAS_UI`; pre-compiles hot variants `0, 6, 14, 19` at context creation and strips `tg_fg` SRAM/barriers when `FC_HAS_FG_LOCK == false`.
+3. **Online nonlinear gamepad stick curve (`dz` + `gamma`):** 32-sample rolling fit over `dz ∈ {0.0, 0.05, 0.08, 0.10, 0.12}` and `gamma ∈ [1.0, 2.6]` (activated only when MSE drops `>= 25 %` over linear, preserving exact `1.0 / 0.0` on linear inputs), applied across observation, continuous warp, extrapolation residual warp, and lead warp.
+4. **New Test 19 (`Online Nonlinear Stick Curve`):** verifies exact recovery of `gamma = 2.00, dz = 0.10, gain = -3.00` in 24 frames.
+5. **Docs:** added [ADR-010](ADR/ADR-010-pso-specialization-and-nonlinear-stick-curve.md) and updated `README.md`.
+
+**Measurements (`make clean && make test && make bench`, STRICT — Apple M4 Max, 1080p, universal `x86_64 arm64`)**
+
+- **ALL 19/19 GPU tests PASS** (0 warnings under `-Wall -Wextra -Werror`).
+- **`depth+3D warp pass` (`make bench`):** **`0.0641 ms`** (down from `0.0827 ms`, **−22.5 %**).
+- **`30 → 300 FPS (x10)` residual warp median (`make bench`):** **`0.018 ms`** (max `0.020 ms`, **5.17× faster** than `v1.0.0`'s `0.093 ms` — all 10 warps/frame total `0.18 ms`!).
+- **Test 19 (`Nonlinear Stick Curve`):** `learned gamma=2.0000, dz=0.1000, gain=-3.0000`; velocity error at `[0.35, 0.65, 0.95]` = **`[0.00%, 0.00%, 0.00%]`** vs `239.80%` linear error on fine aiming!

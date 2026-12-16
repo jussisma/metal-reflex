@@ -106,6 +106,17 @@ static float reflex_encode_depth_ndc_host(
 #define REFLEX_GAIN_MAX_ANG_VEL 20.0f
 #define REFLEX_GAIN_EMA_ALPHA 0.25
 #define REFLEX_MAX_WARP_RAD (3.5 * M_PI / 180.0)
+#define REFLEX_STICK_RING 32
+#define REFLEX_WARP_PSO_VARIANTS 32
+#define REFLEX_STICK_GAMMA_MIN 1.0f
+#define REFLEX_STICK_GAMMA_MAX 2.6f
+#define REFLEX_STICK_DZ_MAX 0.16f
+
+typedef struct ReflexStickSample {
+    float s;       // Signed stick input
+    float omega;   // Signed observed angular velocity (rad/s)
+    uint8_t axis;  // 0 = yaw/x, 1 = pitch/y
+} ReflexStickSample;
 
 typedef struct ReflexInputSample {
     double t;
@@ -122,7 +133,9 @@ typedef struct ReflexRelSample {
 struct MetalReflexContext {
     id<MTLDevice> device;
     id<MTLSharedEvent> gpu_event;
+    id<MTLLibrary> warp_lib;
     id<MTLComputePipelineState> pso_warp;
+    id<MTLComputePipelineState> pso_warp_variants[REFLEX_WARP_PSO_VARIANTS];
     id<MTLComputePipelineState> pso_mv;
     id<MTLBuffer> mv_result_buffers[REFLEX_MV_RING];
     bool mv_slot_pending[REFLEX_MV_RING];
@@ -184,6 +197,13 @@ struct MetalReflexContext {
     double camera_gain_confidence;
     uint32_t camera_gain_samples_yaw;
     uint32_t camera_gain_samples_pitch;
+
+    // v1.3: online nonlinear gamepad stick response curve (deadzone + gamma).
+    float stick_gamma;
+    float stick_deadzone;
+    ReflexStickSample stick_ring[REFLEX_STICK_RING];
+    uint32_t stick_ring_head;
+    uint32_t stick_ring_count;
 
     // v0.5: timestamped high-frequency live input ring.
     ReflexInputSample input_ring[REFLEX_INPUT_RING];
@@ -343,6 +363,69 @@ static id<MTLTexture> make_dummy_texture(id<MTLDevice> device, MTLPixelFormat fo
     return [device newTextureWithDescriptor:dd];
 }
 
+// v1.3: nonlinear analog stick response curve.
+// effective(x) = sign(x) * pow(clamp((|x| - dz) / (1 - dz), 0, 1), gamma)
+static inline double reflex_shape_stick_d(double val, double dz, double gamma) {
+    if (!isfinite(val)) return 0.0;
+    if (dz <= 0.0 && gamma == 1.0) return val;
+    const double av = fabs(val);
+    if (av <= dz) return 0.0;
+    const double denom = fmax(1.0 - dz, 1e-6);
+    double u = (av - dz) / denom;
+    if (u > 1.0) u = 1.0;
+    const double shaped = (gamma == 1.0) ? u : pow(u, gamma);
+    return (val < 0.0) ? -shaped : shaped;
+}
+
+static inline float reflex_shape_stick(float val, float dz, float gamma) {
+    if (dz <= 0.0f && gamma == 1.0f) return val;
+    return (float)reflex_shape_stick_d((double)val, (double)dz, (double)gamma);
+}
+
+// Must be called with ctx->lock held. Compiles and caches one specialized
+// reflex_frame_warp pipeline state for the 5-bit function-constant key:
+//   bit0 has_translation, bit1 has_depth, bit2 has_fg_lock, bit3 has_mv, bit4 has_ui.
+static id<MTLComputePipelineState> reflex_make_warp_pso_locked(
+    MetalReflexContext *ctx,
+    uint32_t key
+) {
+    if (key >= (uint32_t)REFLEX_WARP_PSO_VARIANTS) return nil;
+    id<MTLComputePipelineState> existing = ctx->pso_warp_variants[key];
+    if (existing) return existing;
+    if (!ctx->warp_lib) return nil;
+
+    MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
+    const bool vals[5] = {
+        (key & 1u) != 0u,
+        (key & 2u) != 0u,
+        (key & 4u) != 0u,
+        (key & 8u) != 0u,
+        (key & 16u) != 0u,
+    };
+    for (uint32_t i = 0; i < 5u; ++i) {
+        [cv setConstantValue:&vals[i] type:MTLDataTypeBool atIndex:i];
+    }
+    NSError *err = nil;
+    id<MTLFunction> fn = [ctx->warp_lib newFunctionWithName:@"reflex_frame_warp"
+                                            constantValues:cv
+                                                     error:&err];
+    if (!fn) {
+        fprintf(stderr, "[metal-reflex] warp function specialization error (key=%u): %s\n",
+                key, err.localizedDescription.UTF8String);
+        return nil;
+    }
+    id<MTLComputePipelineState> pso =
+        [ctx->device newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) {
+        fprintf(stderr, "[metal-reflex] warp pipeline error (key=%u): %s\n",
+                key, err.localizedDescription.UTF8String);
+        return nil;
+    }
+    ctx->pso_warp_variants[key] = pso;
+    if (key == 0u) ctx->pso_warp = pso;
+    return pso;
+}
+
 MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfig *config) {
     if (!mtl_device || !config) return NULL;
     @autoreleasepool {
@@ -350,16 +433,20 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
         id<MTLSharedEvent> ev = [device newSharedEvent];
         if (!ev) return NULL;
 
-        id<MTLComputePipelineState> pso = nil;
-        id<MTLComputePipelineState> pso_mv = nil;
-        id<MTLTexture> dummy_depth = nil;
-        id<MTLTexture> dummy_mv = nil;
-        id<MTLTexture> dummy_ui = nil;
+        MetalReflexContext *ctx = (MetalReflexContext *)calloc(1, sizeof(MetalReflexContext));
+        if (!ctx) return NULL;
+        ctx->device = device;
+        ctx->gpu_event = ev;
+        ctx->stick_gamma = 1.0f;
+        ctx->stick_deadzone = 0.0f;
+        pthread_mutex_init(&ctx->lock, NULL);
+
         if (config->enable_frame_warp) {
             NSError *err = nil;
             NSString *src = load_warp_shader();
             if (!src) {
                 fprintf(stderr, "[metal-reflex] missing embedded shader and shaders/reflex_warp.metal\n");
+                metal_reflex_destroy(ctx);
                 return NULL;
             }
             MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
@@ -367,46 +454,44 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
             id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&err];
             if (!lib) {
                 fprintf(stderr, "[metal-reflex] MSL compile failed: %s\n", err.localizedDescription.UTF8String);
+                metal_reflex_destroy(ctx);
                 return NULL;
             }
-            id<MTLFunction> fn = [lib newFunctionWithName:@"reflex_frame_warp"];
-            pso = [device newComputePipelineStateWithFunction:fn error:&err];
-            if (!pso) {
-                fprintf(stderr, "[metal-reflex] pipeline error: %s\n", err.localizedDescription.UTF8String);
-                return NULL;
+            ctx->warp_lib = lib;
+            // Pre-compile the four hottest runtime variants so first-frame
+            // dispatch on the common paths has zero compilation hitch:
+            //   rot_only (0), rot_depth_fg (6), rot_depth_fg_mv (14), depth_trans_ui (19).
+            static const uint32_t precompile_keys[4] = { 0u, 6u, 14u, 19u };
+            for (uint32_t i = 0; i < 4u; ++i) {
+                if (!reflex_make_warp_pso_locked(ctx, precompile_keys[i])) {
+                    metal_reflex_destroy(ctx);
+                    return NULL;
+                }
             }
             id<MTLFunction> fn_mv = [lib newFunctionWithName:@"reflex_estimate_camera_mv"];
-            pso_mv = [device newComputePipelineStateWithFunction:fn_mv error:&err];
+            id<MTLComputePipelineState> pso_mv =
+                [device newComputePipelineStateWithFunction:fn_mv error:&err];
             if (!pso_mv) {
                 fprintf(stderr, "[metal-reflex] MV estimator pipeline error: %s\n",
                         err.localizedDescription.UTF8String);
+                metal_reflex_destroy(ctx);
                 return NULL;
             }
-            dummy_depth = make_dummy_texture(device, MTLPixelFormatR32Float);
-            dummy_mv = make_dummy_texture(device, MTLPixelFormatRG32Float);
-            dummy_ui = make_dummy_texture(device, MTLPixelFormatRGBA8Unorm);
-            if (!dummy_depth || !dummy_mv || !dummy_ui) {
+            ctx->pso_mv = pso_mv;
+            ctx->dummy_depth = make_dummy_texture(device, MTLPixelFormatR32Float);
+            ctx->dummy_mv = make_dummy_texture(device, MTLPixelFormatRG32Float);
+            ctx->dummy_ui = make_dummy_texture(device, MTLPixelFormatRGBA8Unorm);
+            if (!ctx->dummy_depth || !ctx->dummy_mv || !ctx->dummy_ui) {
                 fprintf(stderr, "[metal-reflex] failed to allocate dummy textures\n");
+                metal_reflex_destroy(ctx);
                 return NULL;
             }
-        }
-
-        MetalReflexContext *ctx = (MetalReflexContext *)calloc(1, sizeof(MetalReflexContext));
-        if (!ctx) return NULL;
-        ctx->device = device;
-        ctx->gpu_event = ev;
-        ctx->pso_warp = pso;
-        ctx->pso_mv = pso_mv;
-        ctx->dummy_depth = dummy_depth;
-        ctx->dummy_mv = dummy_mv;
-        ctx->dummy_ui = dummy_ui;
-        if (pso_mv) {
             for (uint32_t i = 0; i < REFLEX_MV_RING; ++i) {
                 id<MTLBuffer> buf = [device newBufferWithLength:sizeof(ReflexMvResult)
                                                         options:MTLResourceStorageModeShared];
                 if (!buf) {
                     fprintf(stderr, "[metal-reflex] failed to allocate MV readback ring\n");
-                    free(ctx);
+                    metal_reflex_destroy(ctx);
                     return NULL;
                 }
                 ctx->mv_result_buffers[i] = buf;
@@ -420,7 +505,6 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
             ctx->config.target_fps = 0.0;
         }
         ctx->mode = METAL_REFLEX_MODE_ON;
-        pthread_mutex_init(&ctx->lock, NULL);
         return ctx;
     }
 }
@@ -429,7 +513,11 @@ void metal_reflex_destroy(MetalReflexContext *ctx) {
     if (!ctx) return;
     @autoreleasepool {
         pthread_mutex_destroy(&ctx->lock);
+        for (uint32_t i = 0; i < (uint32_t)REFLEX_WARP_PSO_VARIANTS; ++i) {
+            ctx->pso_warp_variants[i] = nil;
+        }
         ctx->pso_warp = nil;
+        ctx->warp_lib = nil;
         ctx->pso_mv = nil;
         for (uint32_t i = 0; i < REFLEX_MV_RING; ++i) ctx->mv_result_buffers[i] = nil;
         ctx->dummy_depth = nil;
@@ -827,8 +915,30 @@ bool metal_reflex_encode_frame_warp_mv(
         u.fg_static_mv_max_px_sq = use_mv
             ? (fg_static_mv_max_px * fg_static_mv_max_px) : 0.0f;
 
+        // v1.3: select the dead-code-eliminated specialized PSO variant for the
+        // active feature mask; lazily compile+cache on first use if not one of
+        // the four pre-compiled hot variants.
+        const bool k_has_trans = use_depth && (u.has_translation != 0u);
+        const bool k_has_depth = use_depth;
+        const bool k_has_fg = use_depth && (fg_lock_depth_m > 0.0f);
+        const bool k_has_mv = k_has_fg && use_mv;
+        const bool k_has_ui = use_ui;
+        const uint32_t pso_key =
+            (k_has_trans ? 1u : 0u) |
+            (k_has_depth ? 2u : 0u) |
+            (k_has_fg ? 4u : 0u) |
+            (k_has_mv ? 8u : 0u) |
+            (k_has_ui ? 16u : 0u);
+        pthread_mutex_lock(&ctx->lock);
+        id<MTLComputePipelineState> pso = ctx->pso_warp_variants[pso_key];
+        if (!pso) {
+            pso = reflex_make_warp_pso_locked(ctx, pso_key);
+        }
+        pthread_mutex_unlock(&ctx->lock);
+        if (!pso) return false;
+
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:ctx->pso_warp];
+        [enc setComputePipelineState:pso];
         [enc setTexture:color_in_tex atIndex:0];
         [enc setTexture:color_out_tex atIndex:1];
         [enc setTexture:depth_tex atIndex:2];
@@ -1272,6 +1382,218 @@ static bool update_gain_axis(double candidate, double *gain, uint32_t *samples) 
     return true;
 }
 
+// v1.3: online nonlinear stick curve estimation helpers.
+// Must be called with ctx->lock held.
+static void reflex_stick_ring_push_locked(
+    MetalReflexContext *ctx,
+    float input,
+    double ang_vel,
+    uint8_t axis
+) {
+    if (!isfinite(input) || !isfinite(ang_vel)) return;
+    if (!(fabsf(input) > 0.05f) || !(fabs(ang_vel) > 0.02)) return;
+    if (fabs(ang_vel) > REFLEX_GAIN_MAX_ANG_VEL) return;
+    ReflexStickSample *s = &ctx->stick_ring[ctx->stick_ring_head];
+    s->s = input;
+    s->omega = (float)ang_vel;
+    s->axis = axis;
+    ctx->stick_ring_head = (ctx->stick_ring_head + 1u) % REFLEX_STICK_RING;
+    if (ctx->stick_ring_count < REFLEX_STICK_RING) ctx->stick_ring_count += 1u;
+}
+
+// Mean squared relative error across the rolling ring for a candidate (dz, gamma),
+// with the multiplicative sensitivity fit independently per axis so axes with
+// different learned gains do not confound the shared stick response curve.
+static double reflex_stick_eval_mse_locked(
+    const MetalReflexContext *ctx,
+    double dz,
+    double gamma
+) {
+    const uint32_t count = ctx->stick_ring_count;
+    if (count == 0u) return 1e30;
+    const uint32_t start =
+        (ctx->stick_ring_head + REFLEX_STICK_RING - count) % REFLEX_STICK_RING;
+    double sum_a[2] = { 0.0, 0.0 };
+    double sum_a2[2] = { 0.0, 0.0 };
+    double G[2] = { 0.0, 0.0 };
+    for (uint32_t i = 0; i < count; ++i) {
+        const ReflexStickSample *e =
+            &ctx->stick_ring[(start + i) % REFLEX_STICK_RING];
+        const double a = fabs((double)e->s);
+        const double w = fabs((double)e->omega);
+        if (!(w > 1e-6)) continue;
+        const double sh = fabs(reflex_shape_stick_d(a, dz, gamma));
+        if (!(sh > 1e-8)) continue;
+        const double A = sh / w;
+        const uint32_t ax = (e->axis != 0u) ? 1u : 0u;
+        sum_a[ax] += A;
+        sum_a2[ax] += A * A;
+    }
+    for (uint32_t ax = 0; ax < 2u; ++ax) {
+        if (sum_a2[ax] > 1e-12) G[ax] = sum_a[ax] / sum_a2[ax];
+    }
+    double mse = 0.0;
+    uint32_t total = 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const ReflexStickSample *e =
+            &ctx->stick_ring[(start + i) % REFLEX_STICK_RING];
+        const double a = fabs((double)e->s);
+        const double w = fabs((double)e->omega);
+        if (!(w > 1e-6)) continue;
+        const double sh = fabs(reflex_shape_stick_d(a, dz, gamma));
+        const uint32_t ax = (e->axis != 0u) ? 1u : 0u;
+        const double pred_ratio = G[ax] * sh / w;
+        const double err = 1.0 - pred_ratio;
+        mse += err * err;
+        total += 1u;
+    }
+    return (total > 0u) ? (mse / (double)total) : 1e30;
+}
+
+static bool reflex_fit_stick_curve_locked(
+    MetalReflexContext *ctx,
+    float *out_dz,
+    float *out_gamma
+) {
+    const uint32_t count = ctx->stick_ring_count;
+    if (count < 4u) return false;
+    const uint32_t start =
+        (ctx->stick_ring_head + REFLEX_STICK_RING - count) % REFLEX_STICK_RING;
+    bool has_mid = false;
+    bool has_high = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const float a = fabsf(ctx->stick_ring[(start + i) % REFLEX_STICK_RING].s);
+        if (a >= 0.20f && a <= 0.55f) has_mid = true;
+        if (a >= 0.70f && a <= 1.00f) has_high = true;
+    }
+    if (!(has_mid && has_high)) return false;
+
+    const double linear_mse = reflex_stick_eval_mse_locked(ctx, 0.0, 1.0);
+    if (!isfinite(linear_mse) || !(linear_mse > 1e-9)) return false;
+
+    static const double dz_candidates[5] = { 0.0, 0.05, 0.08, 0.10, 0.12 };
+    double best_mse = linear_mse;
+    double best_dz = 0.0;
+    double best_gamma = 1.0;
+
+    for (uint32_t ci = 0; ci < 5u; ++ci) {
+        const double dz = dz_candidates[ci];
+        double lx[REFLEX_STICK_RING];
+        double ly[REFLEX_STICK_RING];
+        uint8_t ax[REFLEX_STICK_RING];
+        double sum_x[2] = { 0.0, 0.0 };
+        double sum_y[2] = { 0.0, 0.0 };
+        int cnt[2] = { 0, 0 };
+        uint32_t n = 0u;
+        for (uint32_t i = 0; i < count; ++i) {
+            const ReflexStickSample *e =
+                &ctx->stick_ring[(start + i) % REFLEX_STICK_RING];
+            const double a = fabs((double)e->s);
+            const double w = fabs((double)e->omega);
+            if (!(a > dz + 1e-3) || !(w > 1e-6)) continue;
+            const double ac = (a > 1.0) ? 1.0 : a;
+            const double u = (ac - dz) / (1.0 - dz);
+            if (!(u > 1e-4)) continue;
+            const uint32_t axis = (e->axis != 0u) ? 1u : 0u;
+            lx[n] = log(u);
+            ly[n] = log(w);
+            ax[n] = (uint8_t)axis;
+            sum_x[axis] += lx[n];
+            sum_y[axis] += ly[n];
+            cnt[axis] += 1;
+            n += 1u;
+        }
+        if (n < 2u) continue;
+        double mean_x[2] = { 0.0, 0.0 };
+        double mean_y[2] = { 0.0, 0.0 };
+        for (uint32_t axis = 0u; axis < 2u; ++axis) {
+            if (cnt[axis] > 0) {
+                mean_x[axis] = sum_x[axis] / (double)cnt[axis];
+                mean_y[axis] = sum_y[axis] / (double)cnt[axis];
+            }
+        }
+        double cov = 0.0;
+        double var = 0.0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const double dx = lx[i] - mean_x[ax[i]];
+            const double dy = ly[i] - mean_y[ax[i]];
+            cov += dx * dy;
+            var += dx * dx;
+        }
+        if (!(var > 1e-8)) continue;
+        double gamma = cov / var;
+        if (gamma < (double)REFLEX_STICK_GAMMA_MIN) gamma = REFLEX_STICK_GAMMA_MIN;
+        if (gamma > (double)REFLEX_STICK_GAMMA_MAX) gamma = REFLEX_STICK_GAMMA_MAX;
+        const double mse = reflex_stick_eval_mse_locked(ctx, dz, gamma);
+        if (isfinite(mse) && mse < best_mse) {
+            best_mse = mse;
+            best_dz = dz;
+            best_gamma = gamma;
+        }
+    }
+
+    // Only move away from the exact linear model when the nonlinear fit reduces
+    // mean squared relative error by >= 25% over linear (gamma=1, dz=0).
+    if (!(best_mse <= 0.75 * linear_mse)) return false;
+    if (!(best_gamma > 1.001 || best_dz > 1e-4)) return false;
+    if (best_dz < 0.0) best_dz = 0.0;
+    if (best_dz > (double)REFLEX_STICK_DZ_MAX) best_dz = (double)REFLEX_STICK_DZ_MAX;
+    *out_dz = (float)best_dz;
+    *out_gamma = (float)best_gamma;
+    return true;
+}
+
+// Re-estimate per-axis signed sensitivities for the fitted nonlinear curve
+// directly from the rolling ring (minimizing relative squared error).
+static bool reflex_refit_gains_from_ring_locked(
+    MetalReflexContext *ctx,
+    float dz,
+    float gamma,
+    bool *updated_yaw,
+    bool *updated_pitch
+) {
+    const uint32_t count = ctx->stick_ring_count;
+    if (count == 0u) return false;
+    const uint32_t start =
+        (ctx->stick_ring_head + REFLEX_STICK_RING - count) % REFLEX_STICK_RING;
+    double sum_a[2] = { 0.0, 0.0 };
+    double sum_a2[2] = { 0.0, 0.0 };
+    uint32_t n[2] = { 0u, 0u };
+    for (uint32_t i = 0; i < count; ++i) {
+        const ReflexStickSample *e =
+            &ctx->stick_ring[(start + i) % REFLEX_STICK_RING];
+        const double sh = reflex_shape_stick_d((double)e->s, (double)dz, (double)gamma);
+        const double w = (double)e->omega;
+        if (fabs(sh) < 1e-5 || fabs(w) < 1e-5) continue;
+        const double A = sh / w;
+        const uint32_t ax = (e->axis != 0u) ? 1u : 0u;
+        sum_a[ax] += A;
+        sum_a2[ax] += A * A;
+        n[ax] += 1u;
+    }
+    bool any = false;
+    for (uint32_t ax = 0u; ax < 2u; ++ax) {
+        if (n[ax] == 0u || !(sum_a2[ax] > 1e-12)) continue;
+        const double G = sum_a[ax] / sum_a2[ax];
+        if (!isfinite(G) || fabs(G) < 0.02 || fabs(G) > 100.0) continue;
+        if (ax == 0u) {
+            ctx->learned_gain_yaw = G;
+            if (ctx->camera_gain_samples_yaw < UINT32_MAX) {
+                ctx->camera_gain_samples_yaw += 1u;
+            }
+            *updated_yaw = true;
+        } else {
+            ctx->learned_gain_pitch = G;
+            if (ctx->camera_gain_samples_pitch < UINT32_MAX) {
+                ctx->camera_gain_samples_pitch += 1u;
+            }
+            *updated_pitch = true;
+        }
+        any = true;
+    }
+    return any;
+}
+
 void metal_reflex_feed_camera_observation(
     MetalReflexContext *ctx,
     float input_x,
@@ -1289,27 +1611,84 @@ void metal_reflex_feed_camera_observation(
 
     bool updated = false;
     pthread_mutex_lock(&ctx->lock);
-    if (fabsf(input_x) > REFLEX_GAIN_DEADZONE) {
-        const double ang_vel = (double)measured_yaw_rad / frame_dt_s;
-        if (isfinite(ang_vel) &&
-            fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
-            fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
-            const double cand = ang_vel / (double)input_x;
-            if (update_gain_axis(cand, &ctx->learned_gain_yaw,
-                                 &ctx->camera_gain_samples_yaw)) {
-                updated = true;
+
+    const double yaw_vel = (double)measured_yaw_rad / frame_dt_s;
+    const double pitch_vel = (double)measured_pitch_rad / frame_dt_s;
+    reflex_stick_ring_push_locked(ctx, input_x, yaw_vel, 0u);
+    reflex_stick_ring_push_locked(ctx, input_y, pitch_vel, 1u);
+
+    bool curve_fit_applied = false;
+    float fit_dz = 0.0f;
+    float fit_gamma = 1.0f;
+    if (reflex_fit_stick_curve_locked(ctx, &fit_dz, &fit_gamma)) {
+        ctx->stick_deadzone = fit_dz;
+        ctx->stick_gamma = fit_gamma;
+        bool uy = false;
+        bool up = false;
+        reflex_refit_gains_from_ring_locked(ctx, fit_dz, fit_gamma, &uy, &up);
+        if (uy || up) updated = true;
+        curve_fit_applied = true;
+    }
+    const bool nonlinear =
+        (ctx->stick_gamma > REFLEX_STICK_GAMMA_MIN + 1e-4f) ||
+        (ctx->stick_deadzone > 1e-4f);
+
+    if (!nonlinear) {
+        // Exact legacy linear path (gamma = 1.0, dz = 0.0): bit-identical to
+        // v1.2 so existing linear calibration tests keep 0.04% accuracy.
+        if (fabsf(input_x) > REFLEX_GAIN_DEADZONE) {
+            const double ang_vel = yaw_vel;
+            if (isfinite(ang_vel) &&
+                fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
+                fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
+                const double cand = ang_vel / (double)input_x;
+                if (update_gain_axis(cand, &ctx->learned_gain_yaw,
+                                     &ctx->camera_gain_samples_yaw)) {
+                    updated = true;
+                }
             }
         }
-    }
-    if (fabsf(input_y) > REFLEX_GAIN_DEADZONE) {
-        const double ang_vel = (double)measured_pitch_rad / frame_dt_s;
-        if (isfinite(ang_vel) &&
-            fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
-            fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
-            const double cand = ang_vel / (double)input_y;
-            if (update_gain_axis(cand, &ctx->learned_gain_pitch,
-                                 &ctx->camera_gain_samples_pitch)) {
-                updated = true;
+        if (fabsf(input_y) > REFLEX_GAIN_DEADZONE) {
+            const double ang_vel = pitch_vel;
+            if (isfinite(ang_vel) &&
+                fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
+                fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
+                const double cand = ang_vel / (double)input_y;
+                if (update_gain_axis(cand, &ctx->learned_gain_pitch,
+                                     &ctx->camera_gain_samples_pitch)) {
+                    updated = true;
+                }
+            }
+        }
+    } else if (!curve_fit_applied) {
+        // Nonlinear curve active but ring lacks both deflection bands this frame:
+        // keep tracking per-axis gain through the learned response curve.
+        if (fabsf(input_x) > REFLEX_GAIN_DEADZONE) {
+            const float shaped = reflex_shape_stick(
+                input_x, ctx->stick_deadzone, ctx->stick_gamma);
+            const double ang_vel = yaw_vel;
+            if (fabsf(shaped) > 1e-5f && isfinite(ang_vel) &&
+                fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
+                fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
+                const double cand = ang_vel / (double)shaped;
+                if (update_gain_axis(cand, &ctx->learned_gain_yaw,
+                                     &ctx->camera_gain_samples_yaw)) {
+                    updated = true;
+                }
+            }
+        }
+        if (fabsf(input_y) > REFLEX_GAIN_DEADZONE) {
+            const float shaped = reflex_shape_stick(
+                input_y, ctx->stick_deadzone, ctx->stick_gamma);
+            const double ang_vel = pitch_vel;
+            if (fabsf(shaped) > 1e-5f && isfinite(ang_vel) &&
+                fabs(ang_vel) >= REFLEX_GAIN_MIN_ANG_VEL &&
+                fabs(ang_vel) <= REFLEX_GAIN_MAX_ANG_VEL) {
+                const double cand = ang_vel / (double)shaped;
+                if (update_gain_axis(cand, &ctx->learned_gain_pitch,
+                                     &ctx->camera_gain_samples_pitch)) {
+                    updated = true;
+                }
             }
         }
     }
@@ -1361,10 +1740,13 @@ static double integrate_input_locked(
         if (ctx->input_ring[idx].t <= a) active = (int)i;
         else break;
     }
+    const float dz = ctx->stick_deadzone;
+    const float gamma = ctx->stick_gamma;
     uint32_t aidx = (start + (uint32_t)active) % REFLEX_INPUT_RING;
     double cur_t = a;
     double cur_val = x_axis ? (double)ctx->input_ring[aidx].x
                             : (double)ctx->input_ring[aidx].y;
+    cur_val = (double)reflex_shape_stick((float)cur_val, dz, gamma);
     double acc = 0.0;
     for (uint32_t i = (uint32_t)active + 1u; i < count; ++i) {
         uint32_t idx = (start + i) % REFLEX_INPUT_RING;
@@ -1373,8 +1755,9 @@ static double integrate_input_locked(
         if (ti >= b) break;
         acc += cur_val * (ti - cur_t);
         cur_t = ti;
-        cur_val = x_axis ? (double)ctx->input_ring[idx].x
-                         : (double)ctx->input_ring[idx].y;
+        const double raw_val = x_axis ? (double)ctx->input_ring[idx].x
+                                      : (double)ctx->input_ring[idx].y;
+        cur_val = (double)reflex_shape_stick((float)raw_val, dz, gamma);
     }
     acc += cur_val * (b - cur_t);
     return acc;
@@ -1758,11 +2141,13 @@ bool metal_reflex_compute_lead_warp(
             (ctx->input_ring_head + REFLEX_INPUT_RING - 1u) % REFLEX_INPUT_RING;
         const float sx = ctx->input_ring[last_idx].x;
         const float sy = ctx->input_ring[last_idx].y;
+        const float shaped_x = reflex_shape_stick(sx, ctx->stick_deadzone, ctx->stick_gamma);
+        const float shaped_y = reflex_shape_stick(sy, ctx->stick_deadzone, ctx->stick_gamma);
         if (fabsf(sx) > REFLEX_GAIN_DEADZONE && ctx->camera_gain_samples_yaw > 0u) {
-            imp_yaw += ctx->learned_gain_yaw * (double)sx * dt_s * ctx->camera_gain_confidence;
+            imp_yaw += ctx->learned_gain_yaw * (double)shaped_x * dt_s * ctx->camera_gain_confidence;
         }
         if (fabsf(sy) > REFLEX_GAIN_DEADZONE && ctx->camera_gain_samples_pitch > 0u) {
-            imp_pitch += ctx->learned_gain_pitch * (double)sy * dt_s * ctx->camera_gain_confidence;
+            imp_pitch += ctx->learned_gain_pitch * (double)shaped_y * dt_s * ctx->camera_gain_confidence;
         }
     }
 
@@ -2050,5 +2435,7 @@ void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out
         mctx->smooth_overscan_zoom >= 1.0 ? (float)mctx->smooth_overscan_zoom : 1.0f;
     out_stats->suggested_fg_lock_ndc = mctx->suggested_fg_lock_ndc;
     out_stats->suggested_fg_lock_depth_m = mctx->suggested_fg_lock_depth_m;
+    out_stats->learned_stick_gamma = mctx->stick_gamma;
+    out_stats->learned_stick_deadzone = mctx->stick_deadzone;
     pthread_mutex_unlock(&mctx->lock);
 }

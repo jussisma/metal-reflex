@@ -1,6 +1,19 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// v1.3: dead-code-eliminated PSO specialization via MTLFunctionConstantValues.
+// Each constant selects a compile-time specialized variant of reflex_frame_warp:
+//   0: FC_HAS_TRANSLATION (3D translation fixed-point solver + 3x3 bilateral gather)
+//   1: FC_HAS_DEPTH       (depth texture reads / depth-dependent paths)
+//   2: FC_HAS_FG_LOCK     (18x18 threadgroup SRAM foreground tile + barriers)
+//   3: FC_HAS_MV          (motion-vector reads in foreground predicate)
+//   4: FC_HAS_UI          (1:1 UI texture overlay / opaque early return)
+constant bool FC_HAS_TRANSLATION [[function_constant(0)]];
+constant bool FC_HAS_DEPTH [[function_constant(1)]];
+constant bool FC_HAS_FG_LOCK [[function_constant(2)]];
+constant bool FC_HAS_MV [[function_constant(3)]];
+constant bool FC_HAS_UI [[function_constant(4)]];
+
 struct ReflexWarpUniforms {
     uint width;
     uint height;
@@ -91,7 +104,7 @@ static inline bool reflex_is_fg_locked_fast(
         ? (raw_d >= u.fg_lock_ndc)
         : (raw_d <= u.fg_lock_ndc);
     if (!near_d) return false;
-    if (u.has_mv != 0u) {
+    if (FC_HAS_MV && u.has_mv != 0u) {
         constexpr sampler nearest_s(
             coord::normalized, address::clamp_to_edge, filter::nearest);
         const float2 quv = (float2(q) + 0.5f) /
@@ -138,65 +151,132 @@ kernel void reflex_frame_warp(
     uint2 ltg [[thread_position_in_threadgroup]],
     uint2 tgrid [[threadgroup_position_in_grid]]
 ) {
-    threadgroup uint8_t tg_fg[18][18];
-    threadgroup atomic_uint tg_fg_count;
-
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
 
     const float2 inv_size = 1.0f / float2((float)u.width, (float)u.height);
     const int2 ddims = int2((int)depth_in.get_width(), (int)depth_in.get_height());
     const float2 ddims_f = float2((float)ddims.x, (float)ddims.y);
 
+    const float2 uv = (float2(gid) + 0.5f) * inv_size;
+    const float inv_zoom = (u.inv_zoom > 0.5f && u.inv_zoom < 1.0f) ? u.inv_zoom : 1.0f;
+    const float2 uv_zoomed = (uv - 0.5f) * inv_zoom + 0.5f;
+
     // v0.7/v0.8 foreground-anchored lock (3rd-person avatar / 1st-person viewmodel):
     // pixels closer than fg_lock_depth_m stay locked to their screen anchor while
     // camera reprojection never drags or shakes a centered foreground character.
-    // v0.8: pixels on the 1-2 px foreground/background boundary compute a smooth
-    // 3x3 coverage alpha so the silhouette is anti-aliased instead of a 1-px
-    // staircase. Verified foreground interior pixels (coverage == 1) still take
-    // the bit-exact locked fast path.
-    const bool fg_lock_on = (u.has_depth != 0u && u.fg_lock_depth_m > 0.0f);
-    const float inv_zoom = (u.inv_zoom > 0.5f && u.inv_zoom < 1.0f) ? u.inv_zoom : 1.0f;
+    // v1.3: guarded by FC_HAS_FG_LOCK so variants without foreground lock strip
+    // the 18x18 threadgroup SRAM tile, the atomic count and all barriers entirely.
+    bool fg_blend_active = false;
+    float fg_alpha = 0.0f;
+    half3 fg_rgb = half3(0.0h);
+    bool fg_interior = false;
+    half3 fg_locked_rgb = half3(0.0h);
+    const bool fg_lock_on = FC_HAS_FG_LOCK &&
+                            (u.has_depth != 0u && u.fg_lock_depth_m > 0.0f);
 
-    // v1.1: cooperative 18x18 threadgroup SRAM tile cache for the foreground
-    // lock predicate. Every threadgroup loads its depth-space bounding box once
-    // (1.27 evals/thread instead of 9/thread) and shares whether any/all cells
-    // are locked. All threads (including out-of-bounds threads of the final
-    // partial 16x16 group) participate in the barriers below.
-    int2 d_min = int2(0);
-    int tile_count = 0;
-    bool use_tg_fg = false;
-    uint tile_fg_count = 0u;
-    if (fg_lock_on) {
-        const int2 tg_origin = int2(tgrid) * 16;
-        const int2 tg_last = tg_origin + int2(15, 15);
-        const float2 z_tg0 = ((float2(tg_origin) + 0.5f) * inv_size - 0.5f) * inv_zoom + 0.5f;
-        const float2 z_tg1 = ((float2(tg_last) + 0.5f) * inv_size - 0.5f) * inv_zoom + 0.5f;
-        d_min = clamp(int2(floor(z_tg0 * ddims_f)) - 1, int2(0), ddims - 1);
-        const int2 d_max = clamp(int2(floor(z_tg1 * ddims_f)) + 1, int2(0), ddims - 1);
-        use_tg_fg = (d_max.x - d_min.x < 18) && (d_max.y - d_min.y < 18);
-        if (use_tg_fg) {
-            const int tile_w = d_max.x - d_min.x + 1;
-            const int tile_h = d_max.y - d_min.y + 1;
-            tile_count = tile_w * tile_h;
-            const uint ti = ltg.y * 16u + ltg.x;
-            if (ti == 0u) {
-                atomic_store_explicit(&tg_fg_count, 0u, memory_order_relaxed);
+    if (FC_HAS_FG_LOCK) {
+        threadgroup uint8_t tg_fg[18][18];
+        threadgroup atomic_uint tg_fg_count;
+        if (fg_lock_on) {
+            // v1.1: cooperative 18x18 threadgroup SRAM tile cache for the
+            // foreground lock predicate. Every threadgroup loads its depth-space
+            // bounding box once and shares whether any/all cells are locked. All
+            // threads (including out-of-bounds threads of the final partial
+            // 16x16 group) participate in the barriers below.
+            const int2 tg_origin = int2(tgrid) * 16;
+            const int2 tg_last = tg_origin + int2(15, 15);
+            const float2 z_tg0 = ((float2(tg_origin) + 0.5f) * inv_size - 0.5f) * inv_zoom + 0.5f;
+            const float2 z_tg1 = ((float2(tg_last) + 0.5f) * inv_size - 0.5f) * inv_zoom + 0.5f;
+            const int2 d_min = clamp(int2(floor(z_tg0 * ddims_f)) - 1, int2(0), ddims - 1);
+            const int2 d_max = clamp(int2(floor(z_tg1 * ddims_f)) + 1, int2(0), ddims - 1);
+            const bool use_tg_fg = (d_max.x - d_min.x < 18) && (d_max.y - d_min.y < 18);
+            int tile_count = 0;
+            uint tile_fg_count = 0u;
+            if (use_tg_fg) {
+                const int tile_w = d_max.x - d_min.x + 1;
+                const int tile_h = d_max.y - d_min.y + 1;
+                tile_count = tile_w * tile_h;
+                const uint ti = ltg.y * 16u + ltg.x;
+                if (ti == 0u) {
+                    atomic_store_explicit(&tg_fg_count, 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint local_fg = 0u;
+                for (uint k = ti; k < (uint)tile_count; k += 256u) {
+                    const int ix = (int)(k % (uint)tile_w);
+                    const int iy = (int)(k / (uint)tile_w);
+                    const bool locked = reflex_is_fg_locked_fast(
+                        d_min + int2(ix, iy), ddims, depth_in, mv_in, u);
+                    tg_fg[iy][ix] = locked ? (uint8_t)1 : (uint8_t)0;
+                    if (locked) local_fg += 1u;
+                }
+                if (local_fg > 0u) {
+                    atomic_fetch_add_explicit(&tg_fg_count, local_fg, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                tile_fg_count = atomic_load_explicit(&tg_fg_count, memory_order_relaxed);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint local_fg = 0u;
-            for (uint k = ti; k < (uint)tile_count; k += 256u) {
-                const int ix = (int)(k % (uint)tile_w);
-                const int iy = (int)(k / (uint)tile_w);
-                const bool locked = reflex_is_fg_locked_fast(
-                    d_min + int2(ix, iy), ddims, depth_in, mv_in, u);
-                tg_fg[iy][ix] = locked ? (uint8_t)1 : (uint8_t)0;
-                if (locked) local_fg += 1u;
+            if (gid.x < u.width && gid.y < u.height) {
+                const int2 fdp = clamp(
+                    int2(floor(uv_zoomed * ddims_f)),
+                    int2(0, 0), ddims - 1);
+                int fg_taps = 0;
+                bool have_taps = false;
+                if (use_tg_fg) {
+                    if (tile_fg_count == 0u) {
+                        fg_taps = 0;
+                        have_taps = true;
+                    } else if (tile_fg_count == (uint)tile_count) {
+                        fg_taps = 9;
+                        have_taps = true;
+                    }
+                }
+                if (!have_taps) {
+                    for (int oy = -1; oy <= 1; ++oy) {
+                        for (int ox = -1; ox <= 1; ++ox) {
+                            const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
+                            bool locked;
+                            if (use_tg_fg) {
+                                locked = tg_fg[q.y - d_min.y][q.x - d_min.x] != 0u;
+                            } else {
+                                locked = reflex_is_fg_locked_fast(q, ddims, depth_in, mv_in, u);
+                            }
+                            if (locked) fg_taps++;
+                        }
+                    }
+                }
+                fg_alpha = (float)fg_taps / 9.0f;
+                if (fg_alpha >= 0.99999f) {
+                    // Deep foreground interior: 100% screen-anchored at matching
+                    // inv_zoom so foreground and background never exhibit a
+                    // zoom-scale seam. Deferred until after UI opaque early-out.
+                    fg_interior = true;
+                    fg_locked_rgb = half3(color_in.sample(lin, uv_zoomed).rgb);
+                } else if (fg_taps > 0) {
+                    // Boundary pixel: average the locked foreground colors over
+                    // the foreground taps in the 3x3 neighborhood. The foreground
+                    // layer is screen-anchored, so this is the anti-aliased
+                    // foreground coverage contribution mixed over the background.
+                    half3 fg_sum = half3(0.0h);
+                    for (int oy = -1; oy <= 1; ++oy) {
+                        for (int ox = -1; ox <= 1; ++ox) {
+                            const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
+                            bool locked;
+                            if (use_tg_fg) {
+                                locked = tg_fg[q.y - d_min.y][q.x - d_min.x] != 0u;
+                            } else {
+                                locked = reflex_is_fg_locked_fast(q, ddims, depth_in, mv_in, u);
+                            }
+                            if (locked) {
+                                const float2 quv = (float2(q) + 0.5f) / ddims_f;
+                                fg_sum += half3(color_in.sample(lin, quv).rgb);
+                            }
+                        }
+                    }
+                    fg_rgb = fg_sum / half(fg_taps);
+                    fg_blend_active = true;
+                }
             }
-            if (local_fg > 0u) {
-                atomic_fetch_add_explicit(&tg_fg_count, local_fg, memory_order_relaxed);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            tile_fg_count = atomic_load_explicit(&tg_fg_count, memory_order_relaxed);
         }
     }
 
@@ -207,7 +287,7 @@ kernel void reflex_frame_warp(
     // translation fixed-point search and colour sampling. Semi-transparent UI
     // is fetched once here and kept in packed half registers for compositing.
     bool ui_semi = false;
-    if (u.has_ui != 0u &&
+    if (FC_HAS_UI && u.has_ui != 0u &&
         gid.x < ui_tex.get_width() && gid.y < ui_tex.get_height()) {
         const float4 ui = ui_tex.read(gid);
         if (ui.a >= 0.999999f) {
@@ -217,79 +297,15 @@ kernel void reflex_frame_warp(
         ui_semi = (ui.a > 0.0f);
     }
 
-    float2 uv = (float2(gid) + 0.5f) * inv_size;
-    const float2 uv_zoomed = (uv - 0.5f) * inv_zoom + 0.5f;
-
-    bool fg_blend_active = false;
-    float fg_alpha = 0.0f;
-    half3 fg_rgb = half3(0.0h);
-
-    if (fg_lock_on) {
-        const int2 fdp = clamp(
-            int2(floor(uv_zoomed * ddims_f)),
-            int2(0, 0), ddims - 1);
-        int fg_taps = 0;
-        bool have_taps = false;
-        if (use_tg_fg) {
-            if (tile_fg_count == 0u) {
-                fg_taps = 0;
-                have_taps = true;
-            } else if (tile_fg_count == (uint)tile_count) {
-                fg_taps = 9;
-                have_taps = true;
-            }
+    if (FC_HAS_FG_LOCK && fg_interior) {
+        half3 locked_rgb = fg_locked_rgb;
+        if (FC_HAS_UI && ui_semi) {
+            const half4 ui = half4(ui_tex.read(gid));
+            const half ui_a = ui.a;
+            locked_rgb = half3(ui.rgb) * ui_a + locked_rgb * (1.0h - ui_a);
         }
-        if (!have_taps) {
-            for (int oy = -1; oy <= 1; ++oy) {
-                for (int ox = -1; ox <= 1; ++ox) {
-                    const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
-                    bool locked;
-                    if (use_tg_fg) {
-                        locked = tg_fg[q.y - d_min.y][q.x - d_min.x] != 0u;
-                    } else {
-                        locked = reflex_is_fg_locked_fast(q, ddims, depth_in, mv_in, u);
-                    }
-                    if (locked) fg_taps++;
-                }
-            }
-        }
-        fg_alpha = (float)fg_taps / 9.0f;
-        if (fg_alpha >= 0.99999f) {
-            // Deep foreground interior: 100% screen-anchored at matching inv_zoom
-            // so foreground and background never exhibit a zoom-scale seam.
-            half3 locked_rgb = half3(color_in.sample(lin, uv_zoomed).rgb);
-            if (ui_semi) {
-                const half4 ui = half4(ui_tex.read(gid));
-                const half ui_a = ui.a;
-                locked_rgb = half3(ui.rgb) * ui_a + locked_rgb * (1.0h - ui_a);
-            }
-            color_out.write(float4(float3(locked_rgb), 1.0f), gid);
-            return;
-        }
-        if (fg_taps > 0) {
-            // Boundary pixel: average the locked foreground colors over the
-            // foreground taps in the 3x3 neighborhood. The foreground layer is
-            // screen-anchored, so this is the anti-aliased foreground coverage
-            // contribution to be mixed over the warped background below.
-            half3 fg_sum = half3(0.0h);
-            for (int oy = -1; oy <= 1; ++oy) {
-                for (int ox = -1; ox <= 1; ++ox) {
-                    const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
-                    bool locked;
-                    if (use_tg_fg) {
-                        locked = tg_fg[q.y - d_min.y][q.x - d_min.x] != 0u;
-                    } else {
-                        locked = reflex_is_fg_locked_fast(q, ddims, depth_in, mv_in, u);
-                    }
-                    if (locked) {
-                        const float2 quv = (float2(q) + 0.5f) / ddims_f;
-                        fg_sum += half3(color_in.sample(lin, quv).rgb);
-                    }
-                }
-            }
-            fg_rgb = fg_sum / half(fg_taps);
-            fg_blend_active = true;
-        }
+        color_out.write(float4(float3(locked_rgb), 1.0f), gid);
+        return;
     }
 
     float2 ndc = uv * 2.0f - 1.0f; // [-1, 1], +x right, +y down
@@ -325,7 +341,8 @@ kernel void reflex_frame_warp(
     // reuse it when the resolved lookup stays on that pixel.
     int2 cached_px = int2(0);
     float cached_raw = 0.0f;
-    if (u.has_depth != 0u && u.has_translation != 0u) {
+    if (FC_HAS_TRANSLATION && FC_HAS_DEPTH &&
+        u.has_depth != 0u && u.has_translation != 0u) {
         const float3 T = float3(u.delta_pos_x, u.delta_pos_y, u.delta_pos_z);
         const float inv_dz = 1.0f / max(d.z, 1e-4f);
 
@@ -401,15 +418,15 @@ kernel void reflex_frame_warp(
     float4 c;
     float z_ref = 0.0f;
 
-    if (u.has_depth == 0u) {
+    if (!FC_HAS_DEPTH || u.has_depth == 0u) {
         c = color_in.sample(lin, clamped);
-    } else if (u.has_translation == 0u) {
+    } else if (!FC_HAS_TRANSLATION || u.has_translation == 0u) {
         // v1.1 pure rotational warp fast path: the rotational projection is
         // exact and depth-independent, so no translation solver, depth-gradient
         // or parallax hypothesis search is needed. Only the locked-foreground
         // footprint guard requires a single raw-NDC depth test.
         bool bg_into_fg = false;
-        if (fg_lock_on && !oob) {
+        if (FC_HAS_FG_LOCK && fg_lock_on && !oob) {
             bg_into_fg = reflex_is_fg_locked_fast(cpx, ddims, depth_in, mv_in, u);
         }
         if (bg_into_fg) {
@@ -500,7 +517,7 @@ kernel void reflex_frame_warp(
             }
         }
 
-        if (fg_lock_on && !oob &&
+        if (FC_HAS_FG_LOCK && fg_lock_on && !oob &&
             reflex_is_fg_locked_fast(cpx, ddims, depth_in, mv_in, u)) {
             // Background pixel warped into the locked foreground character's footprint:
             // never copy character pixels into the background; step outward along the
@@ -633,14 +650,14 @@ kernel void reflex_frame_warp(
     half3 rgb = half3(c.rgb);
 
     // v0.8 soft 2-pixel silhouette feathering on the foreground/background boundary.
-    if (fg_blend_active) {
+    if (FC_HAS_FG_LOCK && fg_blend_active) {
         const half fg_a = half(fg_alpha);
         rgb = fg_rgb * fg_a + rgb * (1.0h - fg_a);
     }
 
     // Crisp HUD/reticle/minimap overlay: 1:1 screen-space composite AFTER the
     // warp (opaque pixels returned at the top; semi-transparent reused here).
-    if (ui_semi) {
+    if (FC_HAS_UI && ui_semi) {
         const half4 ui = half4(ui_tex.read(gid));
         const half ui_a = ui.a;
         rgb = half3(ui.rgb) * ui_a + rgb * (1.0h - ui_a);
