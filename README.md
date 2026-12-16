@@ -1,8 +1,8 @@
-# metal-reflex v1.0.0 — Low-Latency Pacing & Late-Latch Camera Frame Warp for Apple Metal
+# metal-reflex v1.1.0 — Low-Latency Pacing & Late-Latch Camera Frame Warp for Apple Metal
 
 Engine-agnostic, zero-dependency low-latency library for Apple Metal written in C11 / Objective-C / MSL 3.2. It ships as a universal binary (`arm64 + x86_64`) with the MSL 3.2 warp + camera-estimator shader embedded directly into `libmetal_reflex.dylib`, so it is safe to `dlopen` from native ARM64 renderers and Rosetta x86_64 bridges.
 
-**v1.0.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame, Reflex 2 warps the final frame with depth/UI/foreground protection, a GPU motion-vector estimator learns camera gain online and auto-detects a third-person character depth cutoff, the new **MV+Depth character-only foreground lock** anchors the screen-anchored character while keeping near road/ground planes warping continuously with zero depth-contour tearing, temporal EMA removes `auto_fg` cutoff jitter, idle overscan releases cleanly to `1.0000×`, and the coupled `x10` extrapolation residual warp turns 30 FPS real frames into 300 FPS zero-holdback presentation with zero steady-state distortion.
+**v1.1.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame, Reflex 2 warps the final frame with depth/UI/foreground protection in **`0.096 ms`** (`< 0.10 ms` @ 1080p via an `18×18` cooperative SRAM FG-lock tile, host-precomputed NDC cutoff, and pure-rotation fast path — **2.4×–4.5× faster** than `v1.0.0`), the **MV+Depth character-only foreground lock** keeps near road/ground planes warping continuously (`58.26 dB` vs `20.93 dB`, zero character mismatches/leaks), and the coupled `x10` extrapolation residual warp runs at **`0.038 ms` median per warp** (`30 → 300 FPS` zero-holdback).
 
 ## Capabilities
 
@@ -30,7 +30,7 @@ Engine-agnostic, zero-dependency low-latency library for Apple Metal written in 
 
 ## Measured benchmarks — Apple M4 Max, 1080p
 
-All numbers below come from the strict `make clean && make test && make bench` v1.0.0 run on Apple M4 Max (headless, macOS). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
+All numbers below come from the strict `make clean && make test && make bench` v1.1.0 run on Apple M4 Max (headless, macOS, 17/17 PASS). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
 
 ### Reflex 1 — mode sweep (`make test`, 40 frames)
 
@@ -50,9 +50,9 @@ All numbers below come from the strict `make clean && make test && make bench` v
 | Rotational warp | **0.059 ms** avg (max 0.060); PSNR **22.97 → 57.21 dB** (+34.24) |
 | Depth+UI 3D warp | **0.189 ms**; world PSNR **56.72 dB** (+45.28 over 11.44 unwarped); opaque UI **110,304 px, 0 mismatches** |
 | Foreground-protected warp | **0.092 ms**; 1,899,322 bg px, **27** silhouette tolerance leaks, fg interior **99.00 dB** |
-| 3rd-person anchored + 2px feather | **0.243 ms**; **0** interior mismatches, **0** bg leaks, bg PSNR **46.99 dB**, 1356/1356 boundary px feathered |
-| v0.9 auto foreground-lock warp | **0.207 ms**; auto cutoff **2.4985 m** from `2.0 m` character / `20.0 m` bg; **0/182,299** interior mismatches, **0** leaks, bg PSNR **57.57 dB** |
-| **v1.0 MV+Depth character-only lock (sloped road)** | **0.232 ms** median (max 0.233); depth-only road PSNR **20.93 dB** → MV+Depth **58.26 dB**; char interior **0/134,848** mismatches; **0** leaks; `470,918` transition-band pixels |
+| 3rd-person anchored + 2px feather | **0.104 ms** (`v1.0: 0.243 ms`); **0** interior mismatches, **0** bg leaks, bg PSNR **46.99 dB**, 1356/1356 boundary px feathered |
+| v0.9 auto foreground-lock warp | **0.099 ms** (`v1.0: 0.207 ms`); auto cutoff **2.4985 m** from `2.0 m` character / `20.0 m` bg; **0/182,299** interior mismatches, **0** leaks, bg PSNR **57.57 dB** |
+| **v1.0/v1.1 MV+Depth character-only lock (sloped road)** | **0.096 ms** median (max `0.097`, **2.4×–4.5× faster**); depth-only road PSNR **20.93 dB** → MV+Depth **58.26 dB**; char interior **0/134,848** mismatches; **0** leaks; `470,918` transition-band pixels |
 | **v1.0 idle overscan release** | peak **1.0464×** → after `1.0 s` zero input **1.0000×** (stats `1.0000×`, monotonic) |
 | MFG residual `t = 0.50` | **23.32 → 56.47 dB** (+33.15) |
 | MV camera estimator | **0.0223 ms** median; yaw **2.500°** / pitch **-1.500°**, **0.00 %** error; async poll **0.00 %** |
@@ -60,7 +60,7 @@ All numbers below come from the strict `make clean && make test && make bench` v
 | Continuous warp `t=0.25..1.0` | **0 backward steps**, **0.00000°** max jitter |
 | Lead-buffer zero-jitter control law | calib err **0.00 %**, locked; max backward jump **0.0390°**; onset **16.7 ms**; max overscan **1.0200×**; rest warp **0.0000°** |
 | MFG + Reflex 2 `x4` cadence (30→120 FPS) | real interval **33.94 ms** avg (target 33.33); 21 warps; **0** UI mismatches; GPU median **0.101–0.104 ms**; PSNR **54.93–55.48 dB** |
-| Coupled `x10` test (30→300 FPS) | steady residual **0.00000°**; stop overshoot **0.01275°**; reversal **3.333 ms**; GPU residual + fg-lock **0.223 ms**; **0** interior mismatches / **0** leaks |
+| Coupled `x10` test (30→300 FPS) | steady residual **0.00000°**; stop overshoot **0.01275°**; reversal **3.333 ms**; GPU residual + fg-lock **0.093 ms** (`v1.0: 0.223 ms`); **0** interior mismatches / **0** leaks |
 
 ### Controlled `make bench` — 30 FPS and 60 FPS synthetic 1080p workloads
 
@@ -88,8 +88,8 @@ All numbers below come from the strict `make clean && make test && make bench` v
 
 | Metric | Result |
 |---|---|
-| Subframe interval avg (min / max) | **3.341 ms** (3.132 / 3.683 ms) |
-| GPU per residual warp median (max) | **0.093 ms** (0.106 ms) |
+| Subframe interval avg (min / max) | **3.347 ms** (2.928 / 3.739 ms) |
+| GPU per residual warp median (max) | **0.038 ms** (0.041 ms, **2.45× faster** than `v1.0.0`) |
 | Steady-turn residual | **0.00000°** |
 | Sudden-stop overshoot | **0.01275°** |
 | Hard-reversal response | **3.333 ms** (one subframe) |

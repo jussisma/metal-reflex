@@ -39,9 +39,23 @@ typedef struct ReflexWarpUniforms {
     float mv_scale_x;
     float mv_scale_y;
     float fg_static_mv_max_px;
+    // v1.1: host-precomputed trig, inverse tangents, raw-NDC fg cutoff and
+    // squared static-MV ceiling (zero per-pixel trig / divisions / sqrt).
+    float cos_yaw;
+    float sin_yaw;
+    float cos_pitch;
+    float sin_pitch;
+    float inv_tan_x;
+    float inv_tan_y;
+    float fg_lock_ndc;
+    float fg_static_mv_max_px_sq;
+    uint32_t has_translation;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
 } ReflexWarpUniforms;
 
-_Static_assert(sizeof(ReflexWarpUniforms) == 80, "shader uniform layout must stay 80 bytes");
+_Static_assert(sizeof(ReflexWarpUniforms) == 128, "shader uniform layout must stay 128 bytes (16-byte aligned)");
 
 typedef struct ReflexMvUniforms {
     uint32_t width;
@@ -76,6 +90,9 @@ _Static_assert(sizeof(ReflexMvResult) == 40, "MV estimator result layout must ma
 
 static float reflex_decode_depth_ndc_host(
     float d, float n, float f, bool reversed
+);
+static float reflex_encode_depth_ndc_host(
+    float z, float n, float f, bool reversed
 );
 
 #define REFLEX_WINDOW METAL_REFLEX_ROLLING_WINDOW
@@ -702,6 +719,16 @@ bool metal_reflex_encode_frame_warp_mv(
         u.depth_reversed_z = params->depth_reversed_z ? 1u : 0u;
         u.has_depth = use_depth ? 1u : 0u;
         u.has_ui = use_ui ? 1u : 0u;
+        u.cos_yaw = cosf(params->delta_yaw_rad);
+        u.sin_yaw = sinf(params->delta_yaw_rad);
+        u.cos_pitch = cosf(params->delta_pitch_rad);
+        u.sin_pitch = sinf(params->delta_pitch_rad);
+        u.inv_tan_x = 1.0f / fmaxf(u.tan_half_fov_x, 1e-6f);
+        u.inv_tan_y = 1.0f / fmaxf(u.tan_half_fov_y, 1e-6f);
+        u.has_translation =
+            (fabsf(u.delta_pos_x) > 1e-6f ||
+             fabsf(u.delta_pos_y) > 1e-6f ||
+             fabsf(u.delta_pos_z) > 1e-6f) ? 1u : 0u;
         float eff_zoom = (isfinite(params->overscan_zoom) && params->overscan_zoom > 1.0f)
             ? params->overscan_zoom
             : 1.0f;
@@ -738,6 +765,18 @@ bool metal_reflex_encode_frame_warp_mv(
             }
         }
         u.fg_lock_depth_m = fg_lock_depth_m;
+        u.fg_lock_ndc = 0.0f;
+        if (use_depth && fg_lock_depth_m > 0.0f) {
+            const float zn = fmaxf(params->near_plane, 1e-5f);
+            const float zf = fmaxf(params->far_plane, zn + 1e-4f);
+            const float fn = zf * zn;
+            const float range = zf - zn;
+            float d_ndc = params->depth_reversed_z
+                ? ((fn / fg_lock_depth_m) - zn) / range
+                : (zf - (fn / fg_lock_depth_m)) / range;
+            if (!isfinite(d_ndc)) d_ndc = 0.0f;
+            u.fg_lock_ndc = fminf(fmaxf(d_ndc, 0.0f), 1.0f);
+        }
 
         // v1.0 MV+Depth character-only lock: when mv_in is bound, derive the
         // static-MV ceiling from the camera rotation if the caller passed <= 0.
@@ -771,6 +810,8 @@ bool metal_reflex_encode_frame_warp_mv(
         u.mv_scale_x = use_mv ? params->mv_scale_x : 0.0f;
         u.mv_scale_y = use_mv ? params->mv_scale_y : 0.0f;
         u.fg_static_mv_max_px = use_mv ? fg_static_mv_max_px : 0.0f;
+        u.fg_static_mv_max_px_sq = use_mv
+            ? (fg_static_mv_max_px * fg_static_mv_max_px) : 0.0f;
 
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:ctx->pso_warp];
@@ -780,7 +821,9 @@ bool metal_reflex_encode_frame_warp_mv(
         [enc setTexture:ui_texture atIndex:3];
         [enc setTexture:mv_texture atIndex:4];
         [enc setBytes:&u length:sizeof(u) atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(params->width, params->height, 1)
+        const NSUInteger tg_x = ((NSUInteger)params->width + 15u) / 16u;
+        const NSUInteger tg_y = ((NSUInteger)params->height + 15u) / 16u;
+        [enc dispatchThreadgroups:MTLSizeMake(tg_x, tg_y, 1)
             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
         [enc endEncoding];
 

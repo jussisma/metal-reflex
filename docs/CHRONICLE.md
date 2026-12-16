@@ -565,3 +565,26 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 - MV+Depth character-only locking removes the v0.9 ground-plane tear completely: on the sloped-road Test 17 scene the road transition band PSNR jumped from **20.93 dB** (depth-only) to **58.26 dB**, while the anchored character stayed bit-exact (`0 / 134,848` interior mismatches) and leaked zero pixels (`0` leaks) at **0.232 ms** GPU median.
 - The asymmetric temporal EMA stabilizes `auto_fg` (immediate Scene A `2.4985 m` snap, `alpha = 0.18` while tracked, immediate Scene B `0.0 m` reset), and idle overscan release drops the steady envelope from **1.0464×** to **1.0000×** after `1.0 s` at rest without regressing Test 12 (`0.0390°` max backward jump, `16.7 ms` onset, `0.0000°` rest warp).
 - All 17 GPU tests pass with 0 warnings/errors under `-Wall -Wextra -Werror`; the dylib remains universal (`x86_64 arm64`).
+
+
+---
+
+## 2026-12-16 — v1.1.0: Cooperative `18×18` SRAM FG-Lock Tile & Pure-Rotation Fast Path (2.4×–4.5× Faster Warp)
+
+**Changes**
+
+1. **Version bump:** `1.1.0` (`METAL_REFLEX_VERSION_MINOR 1`, `"1.1.0"`), public C ABI unchanged.
+2. **Host-precomputed uniforms (`128 B`, 16-byte aligned):** precomputes `cos/sin` yaw & pitch, `inv_tan_x/y`, exact raw-NDC foreground cutoff `fg_lock_ndc`, `fg_static_mv_max_px_sq`, and `has_translation` on CPU; dispatches full `16×16` threadgroups.
+3. **Zero-division / zero-sqrt `reflex_is_fg_locked_fast` + `18×18` SRAM tile (`tg_fg[18][18]`):** evaluates foreground lock ~1.27× per thread (7× fewer global depth/MV reads), skips the 3×3 loop entirely on background-only tiles (`tg_any_fg == 0`) and takes the direct anchor fast path on deep character interiors (`tg_all_fg == 1`).
+4. **Pure-rotation fast path (`has_translation == 0`):** skips the no-op translation fixed-point solver, 3×3 depth gradient, and 3×3 parallax hypothesis search while preserving the single raw-NDC foreground-footprint guard.
+5. **Translation path optimization:** raw-NDC min/max flat-surface rejection and `half3` bilateral color gather; updated `tools/reflex_bench.m` banner to use `METAL_REFLEX_VERSION_STRING`.
+6. **Docs:** added [ADR-008](ADR/ADR-008-sram-tiled-fg-lock-and-pure-rotation-fastpath.md) and updated `README.md`.
+
+**Measurements (`make clean && make test && make bench`, STRICT — Apple M4 Max, 1080p, universal `x86_64 arm64`)**
+
+- **ALL 17/17 GPU tests PASS** (0 warnings under `-Wall -Wextra -Werror`).
+- **Test 17 (`MV+Depth Character-Only Lock`):** **`0.096 ms`** median (max `0.097 ms`, down from `0.232–0.431 ms`, **2.4×–4.5× faster**), road PSNR **`58.26 dB`** (vs `20.93 dB` depth-only), **`0/134,848`** character mismatches, **`0`** leaks.
+- **Test 16 (`Auto FG-Lock`):** **`0.099 ms`** (down from `0.207–0.391 ms`), `0/182,299` mismatches, `57.57 dB` bg.
+- **Test 15 (`Coupled x10 Residual + FG-Lock`):** **`0.093 ms`** (down from `0.223–0.382 ms`), `0/106,320` mismatches, `3.333 ms` reversal.
+- **Test 14 (`3rd-Person FG-Lock + 2px Feather`):** **`0.104 ms`** (down from `0.243–0.397 ms`), `0` mismatches, `46.99 dB` bg.
+- **`make bench` (`30 → 300 FPS x10`):** GPU/warp median **`0.038 ms`** (max `0.041 ms`, **2.45× faster** than `0.093 ms` — all 10 warps per real frame now cost `< 1 ms` total!).

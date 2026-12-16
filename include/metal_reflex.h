@@ -9,9 +9,9 @@ extern "C" {
 #endif
 
 #define METAL_REFLEX_VERSION_MAJOR 1
-#define METAL_REFLEX_VERSION_MINOR 0
+#define METAL_REFLEX_VERSION_MINOR 1
 #define METAL_REFLEX_VERSION_PATCH 0
-#define METAL_REFLEX_VERSION_STRING "1.0.0"
+#define METAL_REFLEX_VERSION_STRING "1.1.0"
 
 typedef struct MetalReflexContext MetalReflexContext;
 

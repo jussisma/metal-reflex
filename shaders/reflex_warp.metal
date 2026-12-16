@@ -23,9 +23,23 @@ struct ReflexWarpUniforms {
     float mv_scale_x;
     float mv_scale_y;
     float fg_static_mv_max_px;
+    // v1.1: host-precomputed trig, inverse tangents, raw-NDC fg cutoff and
+    // squared static-MV ceiling (zero per-pixel trig / divisions / sqrt).
+    float cos_yaw;
+    float sin_yaw;
+    float cos_pitch;
+    float sin_pitch;
+    float inv_tan_x;
+    float inv_tan_y;
+    float fg_lock_ndc;
+    float fg_static_mv_max_px_sq;
+    uint has_translation;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
-static_assert(sizeof(ReflexWarpUniforms) == 80, "ReflexWarpUniforms size must match host");
+static_assert(sizeof(ReflexWarpUniforms) == 128, "ReflexWarpUniforms size must match host");
 
 // Convert NDC depth in [0,1] to positive view-space Z distance.
 static inline float reflex_decode_depth(float d, constant ReflexWarpUniforms &u) {
@@ -59,13 +73,15 @@ static inline float reflex_read_depth_px(
     return depth_tex.read(uint2(p)).r;
 }
 
-// v1.0 MV+Depth character-only foreground lock predicate.
+// v1.0/v1.1 MV+Depth character-only foreground lock predicate.
 // A near pixel (view_z <= fg_lock_depth_m) qualifies as an anchored foreground
 // character only when its screen-space motion magnitude is at or below
 // fg_static_mv_max_px. The near road/ground plane has large camera-parallax
 // motion vectors and therefore stays unlocked, warping continuously with the
 // background across the depth contour (zero tearing).
-static inline bool reflex_is_fg_locked(
+// v1.1: zero divisions (raw NDC cutoff comparison) and zero sqrt (squared MV
+// ceiling); far background pixels never touch mv_in.
+static inline bool reflex_is_fg_locked_fast(
     int2 q,
     int2 ddims,
     texture2d<float, access::read> depth_in,
@@ -73,9 +89,11 @@ static inline bool reflex_is_fg_locked(
     constant ReflexWarpUniforms &u
 ) {
     q = clamp(q, int2(0, 0), ddims - 1);
-    const float zq = reflex_decode_depth(
-        reflex_read_depth_px(depth_in, q, ddims), u);
-    if (!(zq <= u.fg_lock_depth_m)) return false;
+    const float raw_d = depth_in.read(uint2(q)).r;
+    const bool near_d = (u.depth_reversed_z != 0u)
+        ? (raw_d >= u.fg_lock_ndc)
+        : (raw_d <= u.fg_lock_ndc);
+    if (!near_d) return false;
     if (u.has_mv != 0u) {
         constexpr sampler nearest_s(
             coord::normalized, address::clamp_to_edge, filter::nearest);
@@ -84,7 +102,7 @@ static inline bool reflex_is_fg_locked(
         const float2 mv_uv = mv_in.sample(nearest_s, quv).xy *
                              float2(u.mv_scale_x, u.mv_scale_y);
         const float2 mv_px = mv_uv * float2((float)u.width, (float)u.height);
-        if (!(length(mv_px) <= u.fg_static_mv_max_px)) return false;
+        if (!(dot(mv_px, mv_px) <= u.fg_static_mv_max_px_sq)) return false;
     }
     return true;
 }
@@ -119,15 +137,18 @@ kernel void reflex_frame_warp(
     texture2d<float, access::read> ui_tex [[texture(3)]],
     texture2d<float, access::sample> mv_in [[texture(4)]],
     constant ReflexWarpUniforms &u [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint2 gid [[thread_position_in_grid]],
+    uint2 ltg [[thread_position_in_threadgroup]],
+    uint2 tgrid [[threadgroup_position_in_grid]]
 ) {
-    if (gid.x >= u.width || gid.y >= u.height) return;
+    threadgroup uint8_t tg_fg[18][18];
+    threadgroup atomic_uint tg_fg_count;
 
     constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);
 
     const float2 inv_size = 1.0f / float2((float)u.width, (float)u.height);
-    float2 uv = (float2(gid) + 0.5f) * inv_size;
     const int2 ddims = int2((int)depth_in.get_width(), (int)depth_in.get_height());
+    const float2 ddims_f = float2((float)ddims.x, (float)ddims.y);
 
     // v0.7/v0.8 foreground-anchored lock (3rd-person avatar / 1st-person viewmodel):
     // pixels closer than fg_lock_depth_m stay locked to their screen anchor while
@@ -137,21 +158,87 @@ kernel void reflex_frame_warp(
     // staircase. Verified foreground interior pixels (coverage == 1) still take
     // the bit-exact locked fast path.
     const bool fg_lock_on = (u.has_depth != 0u && u.fg_lock_depth_m > 0.0f);
+    const float inv_zoom = (u.inv_zoom > 0.5f && u.inv_zoom < 1.0f) ? u.inv_zoom : 1.0f;
+
+    // v1.1: cooperative 18x18 threadgroup SRAM tile cache for the foreground
+    // lock predicate. Every threadgroup loads its depth-space bounding box once
+    // (1.27 evals/thread instead of 9/thread) and shares whether any/all cells
+    // are locked. All threads (including out-of-bounds threads of the final
+    // partial 16x16 group) participate in the barriers below.
+    int2 d_min = int2(0);
+    int tile_count = 0;
+    bool use_tg_fg = false;
+    uint tile_fg_count = 0u;
+    if (fg_lock_on) {
+        const int2 tg_origin = int2(tgrid) * 16;
+        const int2 tg_last = tg_origin + int2(15, 15);
+        const float2 z_tg0 = ((float2(tg_origin) + 0.5f) * inv_size - 0.5f) * inv_zoom + 0.5f;
+        const float2 z_tg1 = ((float2(tg_last) + 0.5f) * inv_size - 0.5f) * inv_zoom + 0.5f;
+        d_min = clamp(int2(floor(z_tg0 * ddims_f)) - 1, int2(0), ddims - 1);
+        const int2 d_max = clamp(int2(floor(z_tg1 * ddims_f)) + 1, int2(0), ddims - 1);
+        use_tg_fg = (d_max.x - d_min.x < 18) && (d_max.y - d_min.y < 18);
+        if (use_tg_fg) {
+            const int tile_w = d_max.x - d_min.x + 1;
+            const int tile_h = d_max.y - d_min.y + 1;
+            tile_count = tile_w * tile_h;
+            const uint ti = ltg.y * 16u + ltg.x;
+            if (ti == 0u) {
+                atomic_store_explicit(&tg_fg_count, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint local_fg = 0u;
+            for (uint k = ti; k < (uint)tile_count; k += 256u) {
+                const int ix = (int)(k % (uint)tile_w);
+                const int iy = (int)(k / (uint)tile_w);
+                const bool locked = reflex_is_fg_locked_fast(
+                    d_min + int2(ix, iy), ddims, depth_in, mv_in, u);
+                tg_fg[iy][ix] = locked ? (uint8_t)1 : (uint8_t)0;
+                if (locked) local_fg += 1u;
+            }
+            if (local_fg > 0u) {
+                atomic_fetch_add_explicit(&tg_fg_count, local_fg, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tile_fg_count = atomic_load_explicit(&tg_fg_count, memory_order_relaxed);
+        }
+    }
+
+    if (gid.x >= u.width || gid.y >= u.height) return;
+
+    float2 uv = (float2(gid) + 0.5f) * inv_size;
+    const float2 uv_zoomed = (uv - 0.5f) * inv_zoom + 0.5f;
+
     bool fg_blend_active = false;
     float fg_alpha = 0.0f;
     float3 fg_rgb = float3(0.0f);
-    const float inv_zoom = (u.inv_zoom > 0.5f && u.inv_zoom < 1.0f) ? u.inv_zoom : 1.0f;
-    const float2 uv_zoomed = (uv - 0.5f) * inv_zoom + 0.5f;
 
     if (fg_lock_on) {
         const int2 fdp = clamp(
-            int2(floor(uv_zoomed * float2((float)ddims.x, (float)ddims.y))),
+            int2(floor(uv_zoomed * ddims_f)),
             int2(0, 0), ddims - 1);
         int fg_taps = 0;
-        for (int oy = -1; oy <= 1; ++oy) {
-            for (int ox = -1; ox <= 1; ++ox) {
-                const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
-                if (reflex_is_fg_locked(q, ddims, depth_in, mv_in, u)) fg_taps++;
+        bool have_taps = false;
+        if (use_tg_fg) {
+            if (tile_fg_count == 0u) {
+                fg_taps = 0;
+                have_taps = true;
+            } else if (tile_fg_count == (uint)tile_count) {
+                fg_taps = 9;
+                have_taps = true;
+            }
+        }
+        if (!have_taps) {
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
+                    bool locked;
+                    if (use_tg_fg) {
+                        locked = tg_fg[q.y - d_min.y][q.x - d_min.x] != 0u;
+                    } else {
+                        locked = reflex_is_fg_locked_fast(q, ddims, depth_in, mv_in, u);
+                    }
+                    if (locked) fg_taps++;
+                }
             }
         }
         fg_alpha = (float)fg_taps / 9.0f;
@@ -182,9 +269,14 @@ kernel void reflex_frame_warp(
             for (int oy = -1; oy <= 1; ++oy) {
                 for (int ox = -1; ox <= 1; ++ox) {
                     const int2 q = clamp(fdp + int2(ox, oy), int2(0, 0), ddims - 1);
-                    if (reflex_is_fg_locked(q, ddims, depth_in, mv_in, u)) {
-                        const float2 quv = (float2(q) + 0.5f) /
-                                           float2((float)ddims.x, (float)ddims.y);
+                    bool locked;
+                    if (use_tg_fg) {
+                        locked = tg_fg[q.y - d_min.y][q.x - d_min.x] != 0u;
+                    } else {
+                        locked = reflex_is_fg_locked_fast(q, ddims, depth_in, mv_in, u);
+                    }
+                    if (locked) {
+                        const float2 quv = (float2(q) + 0.5f) / ddims_f;
                         fg_sum += color_in.sample(lin, quv).rgb;
                     }
                 }
@@ -204,23 +296,24 @@ kernel void reflex_frame_warp(
     float3 r = normalize(float3(ndc.x * u.tan_half_fov_x, ndc.y * u.tan_half_fov_y, 1.0f));
 
     // Rotate ray from new camera space into old camera space: R_y(+delta_yaw) * R_x(+delta_pitch) * r
-    const float cp = cos(u.delta_pitch_rad);
-    const float sp = sin(u.delta_pitch_rad);
+    // v1.1: host-precomputed trig (zero per-pixel sin/cos).
+    const float cp = u.cos_pitch;
+    const float sp = u.sin_pitch;
     const float3 rp = float3(r.x, cp * r.y - sp * r.z, sp * r.y + cp * r.z);
 
-    const float cy = cos(u.delta_yaw_rad);
-    const float sy = sin(u.delta_yaw_rad);
+    const float cy = u.cos_yaw;
+    const float sy = u.sin_yaw;
     const float3 d = float3(cy * rp.x + sy * rp.z, rp.y, -sy * rp.x + cy * rp.z);
 
-    const float inv_tan_x = 1.0f / max(u.tan_half_fov_x, 1e-6f);
-    const float inv_tan_y = 1.0f / max(u.tan_half_fov_y, 1e-6f);
+    const float inv_tan_x = u.inv_tan_x;
+    const float inv_tan_y = u.inv_tan_y;
 
     // Rotational lookup (also the fallback when no depth is supplied)
     float inv_z = 1.0f / max(d.z, 1e-4f);
     float2 old_uv = float2((d.x * inv_z) * inv_tan_x, (d.y * inv_z) * inv_tan_y) * 0.5f + 0.5f;
 
     float depth_expected = 0.0f;
-    if (u.has_depth != 0u) {
+    if (u.has_depth != 0u && u.has_translation != 0u) {
         const float3 T = float3(u.delta_pos_x, u.delta_pos_y, u.delta_pos_z);
         const float dz = max(d.z, 1e-4f);
 
@@ -251,33 +344,75 @@ kernel void reflex_frame_warp(
     const float2 clamped = clamp(old_uv, float2(0.0f), float2(1.0f));
 
     const int2 cpx = clamp(
-        int2(floor(clamped * float2((float)ddims.x, (float)ddims.y))),
+        int2(floor(clamped * ddims_f)),
         int2(0, 0), ddims - 1);
 
     float4 c;
     float z_ref = 0.0f;
-    bool have_z_ref = false;
-    bool edge_discontinuity = false;
 
-    if (u.has_depth != 0u) {
-        z_ref = reflex_decode_depth(reflex_read_depth_px(depth_in, cpx, ddims), u);
-        have_z_ref = true;
+    if (u.has_depth == 0u) {
+        c = color_in.sample(lin, clamped);
+    } else if (u.has_translation == 0u) {
+        // v1.1 pure rotational warp fast path: the rotational projection is
+        // exact and depth-independent, so no translation solver, depth-gradient
+        // or parallax hypothesis search is needed. Only the locked-foreground
+        // footprint guard requires a single raw-NDC depth test.
+        bool bg_into_fg = false;
+        if (fg_lock_on && !oob) {
+            bg_into_fg = reflex_is_fg_locked_fast(cpx, ddims, depth_in, mv_in, u);
+        }
+        if (bg_into_fg) {
+            float2 dir = old_uv - uv;
+            float dlen = length(dir);
+            float2 step_uv = (dlen > 1e-5f) ? (dir / dlen) * inv_size * 4.0f : float2(inv_size.x * 4.0f, 0.0f);
+            bool recovered = false;
+            for (int step_i = 1; step_i <= 12; ++step_i) {
+                float2 cand1 = clamp(old_uv + step_uv * float(step_i), float2(0.0f), float2(1.0f));
+                int2 q1 = int2(floor(cand1 * ddims_f));
+                if (!reflex_is_fg_locked_fast(q1, ddims, depth_in, mv_in, u)) {
+                    c = color_in.sample(lin, cand1);
+                    recovered = true;
+                    break;
+                }
+                float2 cand2 = clamp(uv - step_uv * float(step_i), float2(0.0f), float2(1.0f));
+                int2 q2 = int2(floor(cand2 * ddims_f));
+                if (!reflex_is_fg_locked_fast(q2, ddims, depth_in, mv_in, u)) {
+                    c = color_in.sample(lin, cand2);
+                    recovered = true;
+                    break;
+                }
+            }
+            if (!recovered) c = color_in.sample(lin, uv);
+        } else {
+            c = color_in.sample(lin, clamped);
+        }
+    } else {
+        // Translational reprojection path.
+        const float raw_ref = reflex_read_depth_px(depth_in, cpx, ddims);
+        z_ref = reflex_decode_depth(raw_ref, u);
+        bool edge_discontinuity = false;
 
-        // 3x3 depth gradient: relative view-space Z span around the old sample.
+        // 3x3 depth gradient: fast raw-NDC min/max rejection first; only decode
+        // the two extremes when the neighborhood actually varies in depth.
         if (!oob) {
-            float zmin = z_ref;
-            float zmax = z_ref;
+            float rmin = raw_ref;
+            float rmax = raw_ref;
             for (int oy = -1; oy <= 1; ++oy) {
                 for (int ox = -1; ox <= 1; ++ox) {
                     if (ox == 0 && oy == 0) continue;
-                    const float zq = reflex_decode_depth(
-                        reflex_read_depth_px(depth_in, cpx + int2(ox, oy), ddims), u);
-                    zmin = min(zmin, zq);
-                    zmax = max(zmax, zq);
+                    const float rq = reflex_read_depth_px(depth_in, cpx + int2(ox, oy), ddims);
+                    rmin = min(rmin, rq);
+                    rmax = max(rmax, rq);
                 }
             }
-            const float span = (zmax - zmin) / max(z_ref, 1e-4f);
-            edge_discontinuity = (span > 0.035f);
+            if (rmax - rmin > 1e-5f) {
+                const float za = reflex_decode_depth(rmin, u);
+                const float zb = reflex_decode_depth(rmax, u);
+                const float zmin = min(za, zb);
+                const float zmax = max(za, zb);
+                const float span = (zmax - zmin) / max(z_ref, 1e-4f);
+                edge_discontinuity = (span > 0.035f);
+            }
             if (depth_expected > 1e-4f &&
                 fabs(z_ref - depth_expected) > 0.02f * max(z_ref, 1e-4f)) {
                 // Fixed-point solve landed in an occluded/disoccluded region:
@@ -287,7 +422,7 @@ kernel void reflex_frame_warp(
         }
 
         if (fg_lock_on && !oob &&
-            reflex_is_fg_locked(cpx, ddims, depth_in, mv_in, u)) {
+            reflex_is_fg_locked_fast(cpx, ddims, depth_in, mv_in, u)) {
             // Background pixel warped into the locked foreground character's footprint:
             // never copy character pixels into the background; step outward along the
             // warp displacement to recover the adjacent unoccluded background surface.
@@ -299,15 +434,15 @@ kernel void reflex_frame_warp(
             bool recovered = false;
             for (int step_i = 1; step_i <= 12; ++step_i) {
                 float2 cand1 = clamp(old_uv + step_uv * float(step_i), float2(0.0f), float2(1.0f));
-                int2 q1 = int2(floor(cand1 * float2((float)ddims.x, (float)ddims.y)));
-                if (!reflex_is_fg_locked(q1, ddims, depth_in, mv_in, u)) {
+                int2 q1 = int2(floor(cand1 * ddims_f));
+                if (!reflex_is_fg_locked_fast(q1, ddims, depth_in, mv_in, u)) {
                     c = color_in.sample(lin, cand1);
                     recovered = true;
                     break;
                 }
                 float2 cand2 = clamp(uv - step_uv * float(step_i), float2(0.0f), float2(1.0f));
-                int2 q2 = int2(floor(cand2 * float2((float)ddims.x, (float)ddims.y)));
-                if (!reflex_is_fg_locked(q2, ddims, depth_in, mv_in, u)) {
+                int2 q2 = int2(floor(cand2 * ddims_f));
+                if (!reflex_is_fg_locked_fast(q2, ddims, depth_in, mv_in, u)) {
                     c = color_in.sample(lin, cand2);
                     recovered = true;
                     break;
@@ -337,7 +472,7 @@ kernel void reflex_frame_warp(
                                               (pc.y / pc.z) * inv_tan_y) * 0.5f + 0.5f;
                     if (cuv.x < 0.0f || cuv.x > 1.0f || cuv.y < 0.0f || cuv.y > 1.0f) continue;
                     const int2 qc = clamp(
-                        int2(floor(cuv * float2((float)ddims.x, (float)ddims.y))),
+                        int2(floor(cuv * ddims_f)),
                         int2(0, 0), ddims - 1);
                     const float zchk = reflex_decode_depth(
                         reflex_read_depth_px(depth_in, qc, ddims), u);
@@ -358,9 +493,9 @@ kernel void reflex_frame_warp(
             // taps across the silhouette are rejected by depth similarity.
             const float2 gclamped = clamp(old_uv, float2(0.0f), float2(1.0f));
             const int2 gcpx = clamp(
-                int2(floor(gclamped * float2((float)ddims.x, (float)ddims.y))),
+                int2(floor(gclamped * ddims_f)),
                 int2(0, 0), ddims - 1);
-            float4 acc = float4(0.0f);
+            half3 acc = half3(0.0h);
             float wsum = 0.0f;
             for (int oy = -1; oy <= 1; ++oy) {
                 for (int ox = -1; ox <= 1; ++ox) {
@@ -372,19 +507,20 @@ kernel void reflex_frame_warp(
                                           : ((ox == 0 || oy == 0) ? 0.6f : 0.35f);
                     const float w = spatial_w * depth_w;
                     if (w > 0.0f) {
-                        const float2 quv = (float2(q) + 0.5f) /
-                                           float2((float)ddims.x, (float)ddims.y);
-                        acc += color_in.sample(lin, quv) * w;
+                        const float2 quv = (float2(q) + 0.5f) / ddims_f;
+                        acc += half3(color_in.sample(lin, quv).rgb) * half(w);
                         wsum += w;
                     }
                 }
             }
-            c = (wsum > 1e-5f) ? (acc / wsum) : color_in.sample(lin, gclamped);
+            if (wsum > 1e-5f) {
+                c = float4(float3(acc / half(wsum)), 1.0f);
+            } else {
+                c = color_in.sample(lin, gclamped);
+            }
         } else {
             c = color_in.sample(lin, clamped);
         }
-    } else {
-        c = color_in.sample(lin, clamped);
     }
 
     if (oob) {
