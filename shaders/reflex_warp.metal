@@ -8,11 +8,13 @@ using namespace metal;
 //   2: FC_HAS_FG_LOCK     (18x18 threadgroup SRAM foreground tile + barriers)
 //   3: FC_HAS_MV          (motion-vector reads in foreground predicate)
 //   4: FC_HAS_UI          (1:1 UI texture overlay / opaque early return)
+//   5: FC_HAS_RETICLE     (reactive 144-300 Hz center reticle overlay)
 constant bool FC_HAS_TRANSLATION [[function_constant(0)]];
 constant bool FC_HAS_DEPTH [[function_constant(1)]];
 constant bool FC_HAS_FG_LOCK [[function_constant(2)]];
 constant bool FC_HAS_MV [[function_constant(3)]];
 constant bool FC_HAS_UI [[function_constant(4)]];
+constant bool FC_HAS_RETICLE [[function_constant(5)]];
 
 struct ReflexWarpUniforms {
     uint width;
@@ -52,9 +54,16 @@ struct ReflexWarpUniforms {
     float depth_c0;
     float depth_c1;
     float depth_fn;
+    // v1.4: screen roll around +Z optical axis + reactive reticle overlay.
+    float cos_roll;
+    float sin_roll;
+    float reticle_pulse;
+    float reticle_radius_px;
+    uint has_roll;
+    uint _pad_v14[3];
 };
 
-static_assert(sizeof(ReflexWarpUniforms) == 128, "ReflexWarpUniforms size must match host");
+static_assert(sizeof(ReflexWarpUniforms) == 160, "ReflexWarpUniforms size must match host");
 
 // Convert NDC depth in [0,1] to positive view-space Z distance.
 static inline float reflex_decode_depth(float d, constant ReflexWarpUniforms &u) {
@@ -115,6 +124,48 @@ static inline bool reflex_is_fg_locked_fast(
         if (!(dot(mv_px, mv_px) <= u.fg_static_mv_max_px_sq)) return false;
     }
     return true;
+}
+
+// v1.4: Reactive center reticle overlay. Drawn at the very end of the warp
+// right before color_out.write (never hidden by locked foreground, while opaque
+// game UI still returns early and sits cleanly on top). The early bounding-box
+// skip means ~99.92% of pixels execute only two float comparisons.
+static inline half3 reflex_apply_reticle(
+    half3 rgb,
+    uint2 gid,
+    constant ReflexWarpUniforms &u
+) {
+    const float dx = ((float)gid.x + 0.5f) - 0.5f * (float)u.width;
+    const float dy = ((float)gid.y + 0.5f) - 0.5f * (float)u.height;
+    if (fabs(dx) > 20.0f || fabs(dy) > 20.0f) return rgb;
+
+    const float pulse = clamp(u.reticle_pulse, 0.0f, 1.0f);
+    const float radius = (u.reticle_radius_px > 0.0f) ? u.reticle_radius_px : 6.0f;
+    const float gap = fmax(2.5f, radius * (1.0f - 0.35f * pulse));
+    const float tick_len = 5.0f;
+    const float half_thick = 0.55f;
+    const float ax = fabs(dx);
+    const float ay = fabs(dy);
+
+    // Crisp 1.5 px center dot + 4 short ticks with sub-pixel AA.
+    const float dot_sdf = sqrt(dx * dx + dy * dy) - (0.75f + 0.15f * pulse);
+    const float h_seg = fmax(gap - ax, ax - (gap + tick_len));
+    const float v_seg = fmax(gap - ay, ay - (gap + tick_len));
+    const float tick_sdf = min(fmax(h_seg, ay - half_thick),
+                               fmax(v_seg, ax - half_thick));
+    const float sdf = min(dot_sdf, tick_sdf);
+    if (sdf > 1.5f) return rgb;
+
+    const float fill = saturate(0.5f - sdf);
+    const float outline = saturate(1.5f - sdf) * 0.5f;
+
+    const float3 base_col = float3(0.95f, 0.98f, 1.0f);
+    const float3 hot_col = float3(1.0f, 0.88f, 0.45f);
+    const float3 reticle_col = mix(base_col, hot_col, pulse);
+    float3 rgb_f = float3(rgb);
+    rgb_f *= (1.0f - outline);
+    rgb_f = mix(rgb_f, reticle_col, fill);
+    return half3(rgb_f);
 }
 
 // Reflex 2: Late-latch camera reprojection warp with optional depth-aware
@@ -304,6 +355,9 @@ kernel void reflex_frame_warp(
             const half ui_a = ui.a;
             locked_rgb = half3(ui.rgb) * ui_a + locked_rgb * (1.0h - ui_a);
         }
+        if (FC_HAS_RETICLE) {
+            locked_rgb = reflex_apply_reticle(locked_rgb, gid, u);
+        }
         color_out.write(float4(float3(locked_rgb), 1.0f), gid);
         return;
     }
@@ -314,8 +368,15 @@ kernel void reflex_frame_warp(
     // center so rotated rays remain strictly inside [0, 1]^2 (zero OOB streaks).
     ndc *= inv_zoom;
 
-    // Ray in new camera space (+z forward)
-    float3 r = normalize(float3(ndc.x * u.tan_half_fov_x, ndc.y * u.tan_half_fov_y, 1.0f));
+    // Ray in new camera space (+z forward). v1.4 screen roll around +Z rotates
+    // the tangent-plane ray coordinates before pitch/yaw; zero cost when
+    // has_roll == 0 (uniform branch).
+    float2 rxy = float2(ndc.x * u.tan_half_fov_x, ndc.y * u.tan_half_fov_y);
+    if (u.has_roll != 0u) {
+        rxy = float2(u.cos_roll * rxy.x - u.sin_roll * rxy.y,
+                     u.sin_roll * rxy.x + u.cos_roll * rxy.y);
+    }
+    float3 r = normalize(float3(rxy.x, rxy.y, 1.0f));
 
     // Rotate ray from new camera space into old camera space: R_y(+delta_yaw) * R_x(+delta_pitch) * r
     // v1.1: host-precomputed trig (zero per-pixel sin/cos).
@@ -661,6 +722,10 @@ kernel void reflex_frame_warp(
         const half4 ui = half4(ui_tex.read(gid));
         const half ui_a = ui.a;
         rgb = half3(ui.rgb) * ui_a + rgb * (1.0h - ui_a);
+    }
+
+    if (FC_HAS_RETICLE) {
+        rgb = reflex_apply_reticle(rgb, gid, u);
     }
 
     color_out.write(float4(float3(rgb), 1.0f), gid);

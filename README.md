@@ -1,8 +1,8 @@
-# metal-reflex v1.3.0 — Low-Latency Pacing & Late-Latch Camera Frame Warp for Apple Metal
+# metal-reflex v1.4.0 — Low-Latency Pacing, Late-Latch Camera/Action Frame Warp & Reactive Reticle for Apple Metal
 
 Engine-agnostic, zero-dependency low-latency library for Apple Metal written in C11 / Objective-C / MSL 3.2. It ships as a universal binary (`arm64 + x86_64`) with the MSL 3.2 warp + camera-estimator shader embedded directly into `libmetal_reflex.dylib`, so it is safe to `dlopen` from native ARM64 renderers and Rosetta x86_64 bridges.
 
-**v1.3.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame, Reflex 2 compiles dead-code-eliminated `MTLFunctionConstantValues` PSO variants (`0.0641 ms` 3D depth warp, **`0.018 ms` median per `x10` residual warp** = `0.18 ms` total for 300 FPS!), the SIMD MV camera estimator runs in **`0.0175 ms`**, online **nonlinear gamepad stick calibration (`deadzone + gamma`)** achieves **`0.00%` fine-aim velocity error** on console curves (vs `239.8%` linear), and the **MV+Depth character/vehicle-only foreground lock** keeps near road and oncoming traffic warping continuously (`57.69–58.33 dB`, zero mismatches/leaks).
+**v1.4.0 in one line:** Reflex 1 collapses input-to-photon latency to one frame with optional input-read late-latching (`metal_reflex_mark_input_read`), Reflex 2 compiles 6-bit dead-code-eliminated `MTLFunctionConstantValues` PSO variants (`0.0630 ms` 3D depth warp, **`0.019 ms` median per `x10` residual warp**), **Action-Warp** gives `< 3 ms` visual confirmation for steering/strafe onsets and aim/trigger recoil (`0/134,848` foreground mismatches, zero permanent tilt) plus an optional **`144–300 Hz` GPU reactive center reticle (`FC_HAS_RETICLE`)**, online **nonlinear gamepad stick calibration (`deadzone + gamma`)** achieves **`0.00%` fine-aim velocity error**, and the **MV+Depth character/vehicle-only foreground lock** keeps near road and oncoming traffic warping continuously (`57.69–58.33 dB`, zero mismatches/leaks).
 
 ## Capabilities
 
@@ -30,7 +30,7 @@ Engine-agnostic, zero-dependency low-latency library for Apple Metal written in 
 
 ## Measured benchmarks — Apple M4 Max, 1080p
 
-All numbers below come from the strict `make clean && make test && make bench` v1.3.0 run on Apple M4 Max (headless, macOS, 19/19 PASS). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
+All numbers below come from the strict `make clean && make test && make bench` v1.4.0 run on Apple M4 Max (headless, macOS, **21/21 PASS**). GPU times are `MTLCommandBuffer.GPUEndTime - GPUStartTime` medians/averages as reported by the tool.
 
 ### Reflex 1 — mode sweep (`make test`, 40 frames)
 
@@ -59,6 +59,8 @@ All numbers below come from the strict `make clean && make test && make bench` v
 | MV camera estimator (v1.2 SIMD) | **0.0175 ms** median (`v1.1: 0.0225 ms`, **−22 %**); yaw **2.500°** / pitch **-1.500°**, **0.00 %** error; async poll **0.00 %** |
 | Online gain calibration (20 frames) | learned **-2.4010 / +1.6002** vs true `-2.40 / +1.60` (0.04 % / 0.01 %), confidence **0.946** |
 | **v1.3 Nonlinear stick curve (24 frames)** | learned **`gamma=2.0000`, `dz=0.1000`, `gain=-3.0000`**; vel err `@[0.35, 0.65, 0.95]` = **`0.00% / 0.00% / 0.00%`** (vs `239.8%` linear at `0.35`) |
+| **v1.4 Action-Warp (steering lean + trigger kick + MV+Depth)** | steer `0.345°/0.247°` → `0.002°` @ 160 ms; kick `+0.180° / +0.4% FOV` → `0.0006°`; **`0/134,848`** char mismatches, **`0`** leaks |
+| **v1.4 Reactive 144–300 Hz reticle + input-read align** | off bit-exact; `136` pulse diffs strictly inside `±20 px` (`0` outside); `x10` reticle **`0.020–0.038 ms`**; `input_read_offset = 0.250 ms` |
 | Continuous warp `t=0.25..1.0` | **0 backward steps**, **0.00000°** max jitter |
 | Lead-buffer zero-jitter control law | calib err **0.00 %**, locked; max backward jump **0.0390°**; onset **16.7 ms**; max overscan **1.0200×**; rest warp **0.0000°** |
 | MFG + Reflex 2 `x4` cadence (30→120 FPS) | real interval **33.94 ms** avg (target 33.33); 21 warps; **0** UI mismatches; GPU median **0.101–0.104 ms**; PSNR **54.93–55.48 dB** |
@@ -172,5 +174,9 @@ See [`docs/INTEGRATION.md`](docs/INTEGRATION.md) for the complete `dlopen`/direc
 - [ADR-005: Third-Person Foreground-Anchored Warp](docs/ADR/ADR-005-third-person-foreground-anchored-warp.md)
 - [ADR-006: Coupled x10 Extrapolation & Auto FG-Lock](docs/ADR/ADR-006-coupled-x10-extrapolation-and-auto-fg-lock.md)
 - [ADR-007: MV+Depth Character-Only Lock & Idle Overscan Release](docs/ADR/ADR-007-v1-mv-depth-character-lock-and-idle-zoom-release.md)
+- [ADR-008: SRAM-Tiled FG Lock & Pure-Rotation Fast Path](docs/ADR/ADR-008-sram-tiled-fg-lock-and-pure-rotation-fastpath.md)
+- [ADR-009: Early UI Return, Division-Free 3D, SIMD MV & Driving Gate](docs/ADR/ADR-009-early-ui-division-free-3d-simd-mv-and-driving-gate.md)
+- [ADR-010: PSO Specialization & Nonlinear Stick Curve](docs/ADR/ADR-010-pso-specialization-and-nonlinear-stick-curve.md)
+- [ADR-011: Action-Warp, Reactive Reticle & Input-Read Alignment](docs/ADR/ADR-011-action-warp-reactive-reticle-and-input-read-alignment.md)
 - [Integration Guide](docs/INTEGRATION.md) — copy-pasteable C (`dlopen`), Objective-C, Rust FFI, and `libmetal_mfg` pairing.
-- [Engineering Chronicle](docs/CHRONICLE.md) — dated v0.1 → v1.0 history with real M4 Max GPU timings, PSNR, calibration accuracy, and benchmark tables.
+- [Engineering Chronicle](docs/CHRONICLE.md) — dated v0.1 → v1.4 history with real M4 Max GPU timings, PSNR, calibration accuracy, and benchmark tables.

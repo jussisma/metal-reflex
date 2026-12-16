@@ -9,9 +9,9 @@ extern "C" {
 #endif
 
 #define METAL_REFLEX_VERSION_MAJOR 1
-#define METAL_REFLEX_VERSION_MINOR 3
+#define METAL_REFLEX_VERSION_MINOR 4
 #define METAL_REFLEX_VERSION_PATCH 0
-#define METAL_REFLEX_VERSION_STRING "1.3.0"
+#define METAL_REFLEX_VERSION_STRING "1.4.0"
 
 typedef struct MetalReflexContext MetalReflexContext;
 
@@ -75,7 +75,28 @@ typedef struct MetalReflexWarpParams {
     float mv_scale_x;          // Raw mv_in.x -> normalized UV delta (matching observe_mv_async)
     float mv_scale_y;          // Raw mv_in.y -> normalized UV delta
     float fg_static_mv_max_px; // Static speed ceiling in px/frame; <= 0 => auto-derived
+
+    // --- v1.4 extensions (zero-initialise for legacy v1.3 behaviour) ---
+    float delta_roll_rad;        // Screen roll around +Z optical axis in radians (0 = no roll)
+    bool enable_reticle_overlay; // Render reactive center reticle inside reflex_frame_warp after UI/warp
+    float reticle_pulse;         // [0, 1] trigger-fire contraction/highlight intensity
+    float reticle_radius_px;     // Optional crosshair gap/radius in pixels; <= 0 => default 6.0f
 } MetalReflexWarpParams;
+
+// v1.4: Anticipatory action-warp configuration (all zero-safe; <= 0 selects defaults).
+typedef struct MetalReflexActionConfig {
+    bool enable_steering_lean;    // Derivative-driven anticipation on LS lateral deflection
+    bool enable_trigger_kick;     // Crisp micro-pitch + FOV punch on LT+RT rising edge
+    bool enable_reticle_overlay;  // Show reactive center reticle while aiming (LT > 0.5)
+    float max_steer_yaw_deg;      // Default 0.35 deg (<= 0 => default)
+    float max_steer_roll_deg;     // Default 0.25 deg (<= 0 => default)
+    float trigger_kick_pitch_deg; // Default 0.18 deg (<= 0 => default)
+    float trigger_fov_punch;      // Default 0.004 (0.4% zoom pulse; <= 0 => default)
+    float decay_tau_ms;           // Exponential decay time constant; default 28.0 ms (<= 0 => default)
+    float trigger_threshold;      // RT rising-edge threshold; default 0.22 (<= 0 => default)
+    float aim_threshold;          // LT aim gate; default 0.45 (<= 0 => default)
+    float trigger_cooldown_ms;    // Min time between trigger kicks; default 75.0 ms (<= 0 => default)
+} MetalReflexActionConfig;
 
 typedef struct MetalReflexStats {
     double ema_cpu_sim_ms;
@@ -116,6 +137,10 @@ typedef struct MetalReflexStats {
     // --- v1.3 extensions: online nonlinear gamepad stick response curve ---
     float learned_stick_gamma;    // Stick response exponent in [1.0, 2.6] (1.0 = linear)
     float learned_stick_deadzone; // Stick deadzone in [0.0, 0.16] (0.0 = none)
+
+    // --- v1.4 extensions: action-warp telemetry + late-latch input-read offset ---
+    double ema_input_read_offset_ms; // Smoothed mark_sim_start -> mark_input_read offset
+    uint64_t action_kicks_triggered; // Total anticipatory trigger kicks emitted
 } MetalReflexStats;
 
 // v0.3: Inputs for metal_reflex_compute_mfg_residual_warp().
@@ -152,6 +177,11 @@ void metal_reflex_sleep(MetalReflexContext *ctx);
 // Mark CPU simulation/input window for adaptive pacing.
 void metal_reflex_mark_sim_start(MetalReflexContext *ctx);
 void metal_reflex_mark_sim_end(MetalReflexContext *ctx);
+
+// v1.4: Mark the instant live input is actually read (after mark_sim_start, same
+// frame, < 50 ms). Tracks ema_input_read_offset_ms and lets sleep() advance its
+// wake target slightly only once this has been called.
+void metal_reflex_mark_input_read(MetalReflexContext *ctx);
 
 // Attach GPU completion event + timing hook to a frame's MTLCommandBuffer before commit.
 void metal_reflex_attach_command_buffer(MetalReflexContext *ctx, void *mtl_command_buffer);
@@ -396,6 +426,25 @@ float metal_reflex_get_suggested_fg_lock_depth(
     float near_plane,
     float far_plane,
     bool depth_reversed_z
+);
+
+// --- v1.4: Anticipatory action-warp (steering lean + aim/trigger kick + reticle) ---
+// All zero-safe: a never-configured context has every action flag disabled and
+// apply_action_warp is a bit-exact no-op.
+void metal_reflex_set_action_config(MetalReflexContext *ctx, const MetalReflexActionConfig *cfg);
+void metal_reflex_record_action(
+    MetalReflexContext *ctx,
+    float left_stick_x,
+    float left_stick_y,
+    float left_trigger,
+    float right_trigger,
+    uint32_t buttons_mask,
+    double now_s
+);
+void metal_reflex_apply_action_warp(
+    MetalReflexContext *ctx,
+    double now_s,
+    MetalReflexWarpParams *inout_params
 );
 
 void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out_stats);

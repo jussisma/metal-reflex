@@ -3416,6 +3416,522 @@ int main(void) {
             metal_reflex_destroy(nctx);
         }
 
+        // --- Test 20 (v1.4): Action-Warp (Steering Lean + Aim/Trigger Recoil Kick + MV+Depth Character Lock) ---
+        {
+            MetalReflexConfig acfg_flags = {
+                .max_frames_in_flight = 1,
+                .safety_margin_ms = 0.75,
+                .ema_alpha = 0.25,
+                .enable_frame_warp = false,
+                .target_fps = 0.0,
+            };
+            MetalReflexContext *actx =
+                metal_reflex_create((__bridge void *)device, &acfg_flags);
+            if (!actx) {
+                fprintf(stderr, "FAIL: Test 20 action context create\n");
+                return 23;
+            }
+
+            // 1) Disabled action config: apply_action_warp is a bit-exact no-op.
+            MetalReflexActionConfig off20;
+            memset(&off20, 0, sizeof(off20));
+            metal_reflex_set_action_config(actx, &off20);
+            MetalReflexWarpParams noop_base;
+            memset(&noop_base, 0, sizeof(noop_base));
+            noop_base.width = W;
+            noop_base.height = H;
+            noop_base.delta_yaw_rad = 0.03f;
+            noop_base.delta_pitch_rad = -0.01f;
+            noop_base.fov_y_rad = 65.0f * (float)M_PI / 180.0f;
+            noop_base.aspect = (float)W / (float)H;
+            noop_base.overscan_zoom = 1.02f;
+            noop_base.reticle_pulse = 0.4f;
+            noop_base.reticle_radius_px = 9.0f;
+            MetalReflexWarpParams noop_after = noop_base;
+            metal_reflex_record_action(actx, 1.0f, 0.0f, 1.0f, 0.9f, 0u, 0.0);
+            metal_reflex_apply_action_warp(actx, 0.0, &noop_after);
+            if (memcmp(&noop_base, &noop_after, sizeof(noop_base)) != 0) {
+                fprintf(stderr, "FAIL: Test 20 disabled action warp was not a bit-exact no-op\n");
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+
+            // 2) Enable steering lean + trigger kick; verify bounds, kick and exponential decay.
+            MetalReflexActionConfig on20;
+            memset(&on20, 0, sizeof(on20));
+            on20.enable_steering_lean = true;
+            on20.enable_trigger_kick = true;
+            on20.enable_reticle_overlay = false;
+            metal_reflex_set_action_config(actx, &on20);
+            const float max_yaw20 = 0.35f * (float)M_PI / 180.0f;
+            const float max_roll20 = 0.25f * (float)M_PI / 180.0f;
+            MetalReflexWarpParams aw20;
+            memset(&aw20, 0, sizeof(aw20));
+            aw20.width = W;
+            aw20.height = H;
+            aw20.fov_y_rad = 65.0f * (float)M_PI / 180.0f;
+            aw20.aspect = (float)W / (float)H;
+            aw20.overscan_zoom = 1.0f;
+            metal_reflex_record_action(actx, 1.0f, 0.0f, 0.0f, 0.0f, 0u, 0.0);
+            metal_reflex_apply_action_warp(actx, 0.0, &aw20);
+            const float steer_yaw0 = fabsf(aw20.delta_yaw_rad) * 180.0f / (float)M_PI;
+            const float steer_roll0 = fabsf(aw20.delta_roll_rad) * 180.0f / (float)M_PI;
+            if (!(fabsf(aw20.delta_yaw_rad) > 1e-4f) ||
+                !(fabsf(aw20.delta_roll_rad) > 1e-4f) ||
+                fabsf(aw20.delta_yaw_rad) > max_yaw20 + 1e-6f ||
+                fabsf(aw20.delta_roll_rad) > max_roll20 + 1e-6f) {
+                fprintf(stderr, "FAIL: Test 20 steering anticipation out of bounds (yaw=%.4f deg roll=%.4f deg)\n",
+                        steer_yaw0, steer_roll0);
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+            bool steer_decay_monotonic = true;
+            float prev_steer_yaw = fabsf(aw20.delta_yaw_rad);
+            for (int i = 1; i <= 20; ++i) {
+                const double t = 0.008 * (double)i;
+                metal_reflex_record_action(actx, 1.0f, 0.0f, 0.0f, 0.0f, 0u, t);
+                MetalReflexWarpParams step_p;
+                memset(&step_p, 0, sizeof(step_p));
+                step_p.width = W; step_p.height = H;
+                step_p.fov_y_rad = 65.0f * (float)M_PI / 180.0f;
+                step_p.aspect = (float)W / (float)H;
+                step_p.overscan_zoom = 1.0f;
+                metal_reflex_apply_action_warp(actx, t, &step_p);
+                const float cur_yaw_abs = fabsf(step_p.delta_yaw_rad);
+                if (cur_yaw_abs > prev_steer_yaw + 1e-7f) steer_decay_monotonic = false;
+                prev_steer_yaw = cur_yaw_abs;
+                aw20 = step_p;
+            }
+            const float steer_yaw_final = fabsf(aw20.delta_yaw_rad) * 180.0f / (float)M_PI;
+            const float steer_roll_final = fabsf(aw20.delta_roll_rad) * 180.0f / (float)M_PI;
+
+            // Aim + trigger rising edge (LT=1 gate, RT 0 -> 0.9).
+            const double t_kick = 0.200;
+            metal_reflex_record_action(actx, 1.0f, 0.0f, 1.0f, 0.9f, 0u, t_kick);
+            MetalReflexWarpParams kick_p;
+            memset(&kick_p, 0, sizeof(kick_p));
+            kick_p.width = W; kick_p.height = H;
+            kick_p.fov_y_rad = 65.0f * (float)M_PI / 180.0f;
+            kick_p.aspect = (float)W / (float)H;
+            kick_p.overscan_zoom = 1.0f;
+            metal_reflex_apply_action_warp(actx, t_kick, &kick_p);
+            const float kick_pitch_deg = kick_p.delta_pitch_rad * 180.0f / (float)M_PI;
+            const float kick_fov_punch = kick_p.overscan_zoom - 1.0f;
+            MetalReflexStats kst20;
+            metal_reflex_get_stats(actx, &kst20);
+            if (!(fabsf(kick_pitch_deg - 0.18f) < 1e-3f) ||
+                !(fabsf(kick_fov_punch - 0.004f) < 1e-4f) ||
+                kst20.action_kicks_triggered != 1u) {
+                fprintf(stderr, "FAIL: Test 20 trigger kick mismatch (pitch=%.4f deg fov=%.5f kicks=%llu)\n",
+                        kick_pitch_deg, kick_fov_punch,
+                        (unsigned long long)kst20.action_kicks_triggered);
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+            MetalReflexWarpParams kick_last = kick_p;
+            for (int i = 1; i <= 20; ++i) {
+                const double t = t_kick + 0.008 * (double)i;
+                metal_reflex_record_action(actx, 1.0f, 0.0f, 1.0f, 0.9f, 0u, t);
+                MetalReflexWarpParams step_p;
+                memset(&step_p, 0, sizeof(step_p));
+                step_p.width = W; step_p.height = H;
+                step_p.fov_y_rad = 65.0f * (float)M_PI / 180.0f;
+                step_p.aspect = (float)W / (float)H;
+                step_p.overscan_zoom = 1.0f;
+                metal_reflex_apply_action_warp(actx, t, &step_p);
+                kick_last = step_p;
+            }
+            const float kick_pitch_final = fabsf(kick_last.delta_pitch_rad) * 180.0f / (float)M_PI;
+            metal_reflex_get_stats(actx, &kst20);
+            if (!(steer_yaw_final < 0.01f) || !(steer_roll_final < 0.01f) ||
+                !(kick_pitch_final < 0.01f) || kst20.action_kicks_triggered != 1u) {
+                fprintf(stderr, "FAIL: Test 20 action decay failed (steer=%.4f/%.4f deg kick=%.4f deg kicks=%llu)\n",
+                        steer_yaw_final, steer_roll_final, kick_pitch_final,
+                        (unsigned long long)kst20.action_kicks_triggered);
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+
+            // 3) GPU MV+Depth character lock with active roll + pitch kick + FOV punch.
+            const float near20 = 0.1f, far20 = 100.0f;
+            const float fov20 = 65.0f * (float)M_PI / 180.0f;
+            const float aspect20 = (float)W / (float)H;
+            const float yaw20 = 1.5f * (float)M_PI / 180.0f;
+            const float fg_cut20 = 4.0f;
+            const float plane_b20 = 0.05f;
+            const float tan_y20 = tanf(fov20 * 0.5f);
+            const float plane_a20 = 1.8f * (tan_y20 - plane_b20);
+            const float char_z20 = 2.4f;
+            const uint32_t cx0_20 = (uint32_t)((double)W * 0.42);
+            const uint32_t cx1_20 = (uint32_t)((double)W * 0.58);
+            const uint32_t cy0_20 = (uint32_t)((double)H * 0.37);
+            const uint32_t cy1_20 = (uint32_t)((double)H * 0.79);
+
+            float *mv20_cpu = malloc((size_t)W * H * 2 * sizeof(float));
+            float *md20_cpu = malloc((size_t)W * H * sizeof(float));
+            if (!mv20_cpu || !md20_cpu) {
+                fprintf(stderr, "FAIL: Test 20 allocation\n");
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+            MTLTextureDescriptor *mv20_desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                                   width:W height:H mipmapped:NO];
+            mv20_desc.usage = MTLTextureUsageShaderRead;
+            mv20_desc.storageMode = MTLStorageModeShared;
+            id<MTLTexture> tex_mv20 = [device newTextureWithDescriptor:mv20_desc];
+            if (!tex_mv20) {
+                fprintf(stderr, "FAIL: Test 20 MV texture allocation\n");
+                free(mv20_cpu);
+                free(md20_cpu);
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+            render_road_scene(old_cpu, md20_cpu, mv20_cpu, W, H,
+                              0.0f, 0.0f, fov20, near20, far20,
+                              plane_a20, plane_b20, char_z20,
+                              cx0_20, cx1_20, cy0_20, cy1_20, yaw20);
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:old_cpu bytesPerRow:W * 4];
+            [tex_depth replaceRegion:region mipmapLevel:0 withBytes:md20_cpu bytesPerRow:W * 4];
+            [tex_mv20 replaceRegion:region mipmapLevel:0 withBytes:mv20_cpu bytesPerRow:W * 8];
+
+            MetalReflexWarpParams wp20;
+            memset(&wp20, 0, sizeof(wp20));
+            wp20.width = W;
+            wp20.height = H;
+            wp20.delta_yaw_rad = yaw20;
+            wp20.delta_pitch_rad = 0.0f;
+            wp20.fov_y_rad = fov20;
+            wp20.aspect = aspect20;
+            wp20.depth_reversed_z = true;
+            wp20.near_plane = near20;
+            wp20.far_plane = far20;
+            wp20.foreground_lock_depth_m = fg_cut20;
+            wp20.auto_foreground_lock = false;
+            wp20.mv_scale_x = 1.0f / (float)W;
+            wp20.mv_scale_y = 1.0f / (float)H;
+            wp20.fg_static_mv_max_px = 0.0f;
+            wp20.overscan_zoom = 1.12f; // headroom for roll+pitch+yaw; auto_overscan off => known zoom
+            wp20.auto_overscan = false;
+            wp20.max_overscan_zoom = 1.25f;
+
+            // Reset action state and apply an active steering+aim trigger frame at t=0.
+            metal_reflex_set_action_config(actx, &on20);
+            metal_reflex_record_action(actx, 1.0f, 0.0f, 1.0f, 0.9f, 0u, 0.0);
+            metal_reflex_apply_action_warp(actx, 0.0, &wp20);
+            if (!(fabsf(wp20.delta_roll_rad) > 1e-4f) ||
+                !(wp20.delta_pitch_rad > 1e-4f) ||
+                !(wp20.overscan_zoom > 1.12f)) {
+                fprintf(stderr, "FAIL: Test 20 GPU warp params missing active action warp\n");
+                tex_mv20 = nil;
+                free(mv20_cpu); free(md20_cpu);
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+            const float eff_zoom20 = wp20.overscan_zoom;
+            const float inv_z20 = 1.0f / eff_zoom20;
+
+            double act_times[5] = { 0.0 };
+            for (int iter = 0; iter < 7; ++iter) {
+                id<MTLCommandBuffer> cb20 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp_mv(ctx, (__bridge void *)cb20,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth,
+                        (__bridge void *)tex_mv20, NULL,
+                        (__bridge void *)tex_out, &wp20)) {
+                    fprintf(stderr, "FAIL: Test 20 MV+Depth action warp encode\n");
+                    tex_mv20 = nil;
+                    free(mv20_cpu); free(md20_cpu);
+                    metal_reflex_destroy(actx);
+                    return 23;
+                }
+                [cb20 commit];
+                [cb20 waitUntilCompleted];
+                if (iter >= 2) {
+                    act_times[iter - 2] =
+                        (cb20.GPUEndTime - cb20.GPUStartTime) * 1000.0;
+                }
+            }
+            const double act_gpu_median = median_double(act_times, 5);
+            [tex_out getBytes:out_cpu bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+
+            size_t act_char_mismatches = 0, act_char_pixels = 0, act_leaks = 0;
+            const float exp_x0 = 0.5f * (float)W + ((float)cx0_20 - 0.5f * (float)W) * eff_zoom20;
+            const float exp_x1 = 0.5f * (float)W + ((float)cx1_20 - 0.5f * (float)W) * eff_zoom20;
+            const float exp_y0 = 0.5f * (float)H + ((float)cy0_20 - 0.5f * (float)H) * eff_zoom20;
+            const float exp_y1 = 0.5f * (float)H + ((float)cy1_20 - 0.5f * (float)H) * eff_zoom20;
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t idx = (size_t)y * W + x;
+                    const bool in_orig_char =
+                        (x >= cx0_20 && x < cx1_20 && y >= cy0_20 && y < cy1_20);
+                    if (in_orig_char) {
+                        const bool interior =
+                            (x >= cx0_20 + 3 && x + 3 < cx1_20 &&
+                             y >= cy0_20 + 3 && y + 3 < cy1_20);
+                        if (!interior) continue;
+                        act_char_pixels++;
+                        const float ux = ((float)x + 0.5f) / (float)W;
+                        const float uy = ((float)y + 0.5f) / (float)H;
+                        const float zx = ((ux - 0.5f) * inv_z20 + 0.5f) * (float)W - 0.5f;
+                        const float zy = ((uy - 0.5f) * inv_z20 + 0.5f) * (float)H - 0.5f;
+                        const int x0 = (int)floorf(zx), y0 = (int)floorf(zy);
+                        const float fx = zx - (float)x0, fy = zy - (float)y0;
+                        const int xi0 = x0 < 0 ? 0 : (x0 >= (int)W ? (int)W - 1 : x0);
+                        const int yi0 = y0 < 0 ? 0 : (y0 >= (int)H ? (int)H - 1 : y0);
+                        const int xi1 = (xi0 + 1 >= (int)W) ? (int)W - 1 : xi0 + 1;
+                        const int yi1 = (yi0 + 1 >= (int)H) ? (int)H - 1 : yi0 + 1;
+                        const size_t i00 = (size_t)yi0 * W + (size_t)xi0;
+                        const size_t i10 = (size_t)yi0 * W + (size_t)xi1;
+                        const size_t i01 = (size_t)yi1 * W + (size_t)xi0;
+                        const size_t i11 = (size_t)yi1 * W + (size_t)xi1;
+                        for (int c = 0; c < 3; ++c) {
+                            const float exp_c =
+                                (1.0f - fx) * (1.0f - fy) * (float)old_cpu[i00 * 4 + c] +
+                                fx * (1.0f - fy) * (float)old_cpu[i10 * 4 + c] +
+                                (1.0f - fx) * fy * (float)old_cpu[i01 * 4 + c] +
+                                fx * fy * (float)old_cpu[i11 * 4 + c];
+                            if (fabsf((float)out_cpu[idx * 4 + c] - exp_c) > 3.0f) {
+                                act_char_mismatches++;
+                                break;
+                            }
+                        }
+                    } else {
+                        // Character colour must never leak beyond its zoom-expanded footprint.
+                        const bool near_char =
+                            ((float)x >= exp_x0 - 8.0f && (float)x <= exp_x1 + 8.0f &&
+                             (float)y >= exp_y0 - 8.0f && (float)y <= exp_y1 + 8.0f);
+                        if (!near_char &&
+                            out_cpu[idx * 4 + 0] > 195 &&
+                            out_cpu[idx * 4 + 1] < 60 &&
+                            out_cpu[idx * 4 + 2] < 60) {
+                            act_leaks++;
+                        }
+                    }
+                }
+            }
+            printf("  [v1.4 Action-Warp: Steering Lean + Trigger Kick + MV+Depth Lock @ 1080p] steer0=%.4f/%.4f deg -> 160ms %.4f/%.4f deg | kick=%.4f deg fov=+%.3f%% -> 160ms %.4f deg | GPU=%.3f ms | char_mis=%zu/%zu | leaks=%zu\n",
+                   steer_yaw0, steer_roll0, steer_yaw_final, steer_roll_final,
+                   kick_pitch_deg, kick_fov_punch * 100.0f, kick_pitch_final,
+                   act_gpu_median, act_char_mismatches, act_char_pixels, act_leaks);
+            if (act_char_mismatches != 0 || act_char_pixels != 134848 ||
+                act_leaks != 0 || !(act_gpu_median < 0.18) ||
+                !steer_decay_monotonic) {
+                fprintf(stderr, "FAIL: Test 20 action-warp GPU check failed (mis=%zu/%zu leaks=%zu gpu=%.3f ms mono=%d)\n",
+                        act_char_mismatches, act_char_pixels, act_leaks,
+                        act_gpu_median, steer_decay_monotonic ? 1 : 0);
+                tex_mv20 = nil;
+                free(mv20_cpu); free(md20_cpu);
+                metal_reflex_destroy(actx);
+                return 23;
+            }
+            tex_mv20 = nil;
+            free(mv20_cpu);
+            free(md20_cpu);
+            metal_reflex_destroy(actx);
+        }
+
+        // --- Test 21 (v1.4): Reactive 144-300 Hz Reticle Overlay + Late-Latching Input-Read Offset ---
+        {
+            const float fov21 = 65.0f * (float)M_PI / 180.0f;
+            const float aspect21 = (float)W / (float)H;
+            render_panorama(old_cpu, W, H, 0.0f, 0.0f, fov21);
+            [tex_in replaceRegion:region mipmapLevel:0 withBytes:old_cpu bytesPerRow:W * 4];
+
+            MetalReflexWarpParams wp21;
+            memset(&wp21, 0, sizeof(wp21));
+            wp21.width = W;
+            wp21.height = H;
+            wp21.delta_yaw_rad = 0.5f * (float)M_PI / 180.0f;
+            wp21.delta_pitch_rad = -0.25f * (float)M_PI / 180.0f;
+            wp21.fov_y_rad = fov21;
+            wp21.aspect = aspect21;
+
+            uint8_t *base21 = malloc((size_t)W * H * 4);
+            uint8_t *pulse0_21 = malloc((size_t)W * H * 4);
+            uint8_t *pulse1_21 = malloc((size_t)W * H * 4);
+            if (!base21 || !pulse0_21 || !pulse1_21) {
+                fprintf(stderr, "FAIL: Test 21 allocation\n");
+                return 24;
+            }
+
+            // 1) Reticle disabled is bit-exact old behaviour (zero reticle fields vs enabled=false).
+            MetalReflexWarpParams wp21_off = wp21;
+            wp21_off.enable_reticle_overlay = false;
+            wp21_off.reticle_pulse = 0.0f;
+            wp21_off.reticle_radius_px = 0.0f;
+            {
+                id<MTLCommandBuffer> cb21 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)cb21,
+                        (__bridge void *)tex_in, (__bridge void *)tex_out, &wp21_off)) {
+                    fprintf(stderr, "FAIL: Test 21 baseline encode\n");
+                    return 24;
+                }
+                [cb21 commit];
+                [cb21 waitUntilCompleted];
+                [tex_out getBytes:base21 bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            }
+            MetalReflexWarpParams wp21_off2 = wp21_off;
+            wp21_off2.reticle_pulse = 0.85f;
+            wp21_off2.reticle_radius_px = 3.0f;
+            {
+                id<MTLCommandBuffer> cb21 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)cb21,
+                        (__bridge void *)tex_in, (__bridge void *)tex_out, &wp21_off2)) {
+                    fprintf(stderr, "FAIL: Test 21 off encode\n");
+                    return 24;
+                }
+                [cb21 commit];
+                [cb21 waitUntilCompleted];
+                [tex_out getBytes:pulse0_21 bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            }
+            if (memcmp(base21, pulse0_21, (size_t)W * H * 4) != 0) {
+                fprintf(stderr, "FAIL: Test 21 reticle-disabled output not bit-exact\n");
+                return 24;
+            }
+
+            // 2) Reticle pulse=0.0 vs pulse=1.0: crisp changes strictly inside +/-20 px center box.
+            MetalReflexWarpParams wp21_p0 = wp21;
+            wp21_p0.enable_reticle_overlay = true;
+            wp21_p0.reticle_pulse = 0.0f;
+            wp21_p0.reticle_radius_px = 6.0f;
+            {
+                id<MTLCommandBuffer> cb21 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)cb21,
+                        (__bridge void *)tex_in, (__bridge void *)tex_out, &wp21_p0)) {
+                    fprintf(stderr, "FAIL: Test 21 pulse0 encode\n");
+                    return 24;
+                }
+                [cb21 commit];
+                [cb21 waitUntilCompleted];
+                [tex_out getBytes:pulse0_21 bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            }
+            MetalReflexWarpParams wp21_p1 = wp21_p0;
+            wp21_p1.reticle_pulse = 1.0f;
+            {
+                id<MTLCommandBuffer> cb21 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp(ctx, (__bridge void *)cb21,
+                        (__bridge void *)tex_in, (__bridge void *)tex_out, &wp21_p1)) {
+                    fprintf(stderr, "FAIL: Test 21 pulse1 encode\n");
+                    return 24;
+                }
+                [cb21 commit];
+                [cb21 waitUntilCompleted];
+                [tex_out getBytes:pulse1_21 bytesPerRow:W * 4 fromRegion:region mipmapLevel:0];
+            }
+            const float cx21 = 0.5f * (float)W;
+            const float cy21 = 0.5f * (float)H;
+            size_t base_vs_p0_inside = 0, base_vs_p0_outside = 0;
+            size_t p0_vs_p1_inside = 0, p0_vs_p1_outside = 0;
+            for (uint32_t y = 0; y < H; ++y) {
+                for (uint32_t x = 0; x < W; ++x) {
+                    const size_t idx = ((size_t)y * W + x) * 4;
+                    const float dx = ((float)x + 0.5f) - cx21;
+                    const float dy = ((float)y + 0.5f) - cy21;
+                    const bool in_box = (fabsf(dx) <= 20.0f && fabsf(dy) <= 20.0f);
+                    bool diff_b0 = false, diff_01 = false;
+                    for (int c = 0; c < 3; ++c) {
+                        if (abs((int)pulse0_21[idx + c] - (int)base21[idx + c]) > 6) diff_b0 = true;
+                        if (abs((int)pulse1_21[idx + c] - (int)pulse0_21[idx + c]) > 6) diff_01 = true;
+                    }
+                    if (in_box) {
+                        if (diff_b0) base_vs_p0_inside++;
+                        if (diff_01) p0_vs_p1_inside++;
+                    } else {
+                        if (memcmp(pulse0_21 + idx, base21 + idx, 4) != 0) base_vs_p0_outside++;
+                        if (memcmp(pulse1_21 + idx, pulse0_21 + idx, 4) != 0) p0_vs_p1_outside++;
+                    }
+                }
+            }
+            if (base_vs_p0_inside < 20 || p0_vs_p1_inside < 20 ||
+                base_vs_p0_outside != 0 || p0_vs_p1_outside != 0) {
+                fprintf(stderr, "FAIL: Test 21 reticle geometry/pulse failed (vis=%zu pulse_diffs=%zu outside=%zu/%zu)\n",
+                        base_vs_p0_inside, p0_vs_p1_inside,
+                        base_vs_p0_outside, p0_vs_p1_outside);
+                return 24;
+            }
+
+            // 3) x10 coupled extrapolation warp with reticle enabled: GPU median < 0.045 ms.
+            const float theta_yaw21 = 0.6f * (float)M_PI / 180.0f;
+            const float theta_pitch21 = 0.25f * (float)M_PI / 180.0f;
+            // Use a uniform depth plane for the pure-rotation fast path.
+            float *d21_cpu = malloc((size_t)W * H * sizeof(float));
+            if (!d21_cpu) {
+                fprintf(stderr, "FAIL: Test 21 depth allocation\n");
+                return 24;
+            }
+            const float d21_val = ndc_depth_from_z(6.0f, 0.1f, 100.0f, true);
+            for (size_t i = 0; i < (size_t)W * H; ++i) d21_cpu[i] = d21_val;
+            [tex_depth replaceRegion:region mipmapLevel:0 withBytes:d21_cpu bytesPerRow:W * 4];
+            free(d21_cpu);
+
+            MetalReflexExtrapWarpInput ei21;
+            memset(&ei21, 0, sizeof(ei21));
+            ei21.width = W; ei21.height = H;
+            ei21.fov_y_rad = fov21;
+            ei21.aspect = aspect21;
+            ei21.alpha = 0.5f;
+            ei21.delta_yaw_rad = 0.5f * theta_yaw21;
+            ei21.delta_pitch_rad = 0.5f * theta_pitch21;
+            ei21.extrap_obs_yaw_rad = theta_yaw21;
+            ei21.extrap_obs_pitch_rad = theta_pitch21;
+            ei21.near_plane = 0.1f;
+            ei21.far_plane = 100.0f;
+            ei21.depth_reversed_z = true;
+            ei21.has_depth = true;
+            ei21.max_overscan_zoom = 1.12f;
+            MetalReflexWarpParams expwp21;
+            if (!metal_reflex_compute_extrap_residual_warp(ctx, &ei21, &expwp21)) {
+                fprintf(stderr, "FAIL: Test 21 coupled warp compute\n");
+                return 24;
+            }
+            expwp21.enable_reticle_overlay = true;
+            expwp21.reticle_pulse = 0.5f;
+            expwp21.reticle_radius_px = 6.0f;
+            double x10_times[11] = { 0.0 };
+            for (int iter = 0; iter < 13; ++iter) {
+                id<MTLCommandBuffer> cb21 = [queue commandBuffer];
+                if (!metal_reflex_encode_frame_warp_ex(ctx, (__bridge void *)cb21,
+                        (__bridge void *)tex_in, (__bridge void *)tex_depth, NULL,
+                        (__bridge void *)tex_out, &expwp21)) {
+                    fprintf(stderr, "FAIL: Test 21 coupled x10 encode\n");
+                    return 24;
+                }
+                [cb21 commit];
+                [cb21 waitUntilCompleted];
+                if (iter >= 2) {
+                    x10_times[iter - 2] =
+                        (cb21.GPUEndTime - cb21.GPUStartTime) * 1000.0;
+                }
+            }
+            const double x10_reticle_gpu_ms = median_double(x10_times, 11);
+            if (!(x10_reticle_gpu_ms < 0.045)) {
+                fprintf(stderr, "FAIL: Test 21 reticle x10 coupled warp too slow (%.4f ms)\n",
+                        x10_reticle_gpu_ms);
+                return 24;
+            }
+
+            // 4) Reflex 1 late-latching input-read alignment telemetry.
+            metal_reflex_mark_sim_start(ctx);
+            spin_ms(0.25);
+            metal_reflex_mark_input_read(ctx);
+            MetalReflexStats st21;
+            memset(&st21, 0, sizeof(st21));
+            metal_reflex_get_stats(ctx, &st21);
+            if (!(st21.ema_input_read_offset_ms > 0.0) ||
+                !(st21.ema_input_read_offset_ms < 50.0)) {
+                fprintf(stderr, "FAIL: Test 21 mark_input_read offset invalid (%.4f ms)\n",
+                        st21.ema_input_read_offset_ms);
+                return 24;
+            }
+            printf("  [v1.4 Reticle Overlay + Input-Read Alignment] off_bit_exact=1 | pulse0_pixels=%zu pulse_diffs=%zu outside_diffs=%zu/%zu | x10_reticle_gpu_median=%.4f ms | input_read_offset=%.3f ms\n",
+                   base_vs_p0_inside, p0_vs_p1_inside,
+                   base_vs_p0_outside, p0_vs_p1_outside,
+                   x10_reticle_gpu_ms, st21.ema_input_read_offset_ms);
+            free(base21);
+            free(pulse0_21);
+            free(pulse1_21);
+        }
+
         metal_reflex_destroy(ctx);
         free(old_cpu);
         free(gt_cpu);
@@ -3424,7 +3940,7 @@ int main(void) {
         free(gt_plane);
         free(ui_cpu);
         free(depth_cpu);
-        printf("ALL metal-reflex GPU TESTS PASSED! (19/19)\n");
+        printf("ALL metal-reflex GPU TESTS PASSED! (21/21)\n");
         return 0;
     }
 }

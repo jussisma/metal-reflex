@@ -53,9 +53,16 @@ typedef struct ReflexWarpUniforms {
     float depth_c0;
     float depth_c1;
     float depth_fn;
+    // v1.4: screen roll + reactive reticle overlay.
+    float cos_roll;
+    float sin_roll;
+    float reticle_pulse;
+    float reticle_radius_px;
+    uint32_t has_roll;
+    uint32_t _pad_v14[3];
 } ReflexWarpUniforms;
 
-_Static_assert(sizeof(ReflexWarpUniforms) == 128, "shader uniform layout must stay 128 bytes (16-byte aligned)");
+_Static_assert(sizeof(ReflexWarpUniforms) == 160, "shader uniform layout must stay 160 bytes (16-byte aligned)");
 
 typedef struct ReflexMvUniforms {
     uint32_t width;
@@ -88,6 +95,10 @@ typedef struct ReflexMvResult {
 _Static_assert(sizeof(ReflexMvUniforms) == 48, "MV estimator uniform layout must match MSL");
 _Static_assert(sizeof(ReflexMvResult) == 40, "MV estimator result layout must match MSL");
 
+static float reflex_compute_required_overscan_roll(
+    float delta_yaw_rad, float delta_pitch_rad, float delta_roll_rad,
+    float fov_y_rad, float aspect, float max_zoom
+);
 static float reflex_decode_depth_ndc_host(
     float d, float n, float f, bool reversed
 );
@@ -107,10 +118,18 @@ static float reflex_encode_depth_ndc_host(
 #define REFLEX_GAIN_EMA_ALPHA 0.25
 #define REFLEX_MAX_WARP_RAD (3.5 * M_PI / 180.0)
 #define REFLEX_STICK_RING 32
-#define REFLEX_WARP_PSO_VARIANTS 32
+#define REFLEX_WARP_PSO_VARIANTS 64
 #define REFLEX_STICK_GAMMA_MIN 1.0f
 #define REFLEX_STICK_GAMMA_MAX 2.6f
 #define REFLEX_STICK_DZ_MAX 0.16f
+#define REFLEX_ACTION_DEFAULT_STEER_YAW_DEG 0.35f
+#define REFLEX_ACTION_DEFAULT_STEER_ROLL_DEG 0.25f
+#define REFLEX_ACTION_DEFAULT_KICK_PITCH_DEG 0.18f
+#define REFLEX_ACTION_DEFAULT_FOV_PUNCH 0.004f
+#define REFLEX_ACTION_DEFAULT_DECAY_TAU_MS 28.0f
+#define REFLEX_ACTION_DEFAULT_TRIGGER_THR 0.22f
+#define REFLEX_ACTION_DEFAULT_AIM_THR 0.45f
+#define REFLEX_ACTION_DEFAULT_KICK_COOLDOWN_MS 75.0f
 
 typedef struct ReflexStickSample {
     float s;       // Signed stick input
@@ -258,7 +277,73 @@ struct MetalReflexContext {
     float fg_decode_far;
     bool fg_decode_reversed;
     bool fg_decode_planes_valid;
+
+    // v1.4: anticipatory action-warp state (steering lean + trigger kick + reticle).
+    MetalReflexActionConfig action_cfg;
+    bool action_rt_armed;
+    bool action_has_record_s;
+    bool action_has_eval_s;
+    bool action_has_kick_s;
+    double action_last_record_s;
+    double action_last_eval_s;
+    double action_last_kick_s;
+    float action_ls_x_ema;
+    float action_left_trigger;
+    float action_right_trigger;
+    uint32_t action_buttons_mask;
+    float action_yaw_rad;
+    float action_pitch_rad;
+    float action_roll_rad;
+    float action_fov_punch;
+    float action_reticle_pulse;
+    uint64_t action_kicks_triggered;
+
+    // v1.4: Reflex 1 late-latching input-read alignment telemetry.
+    double ema_input_read_offset_ms;
+    bool input_read_seen;
 };
+
+static MetalReflexActionConfig reflex_default_action_config(void) {
+    MetalReflexActionConfig c;
+    memset(&c, 0, sizeof(c));
+    c.max_steer_yaw_deg = REFLEX_ACTION_DEFAULT_STEER_YAW_DEG;
+    c.max_steer_roll_deg = REFLEX_ACTION_DEFAULT_STEER_ROLL_DEG;
+    c.trigger_kick_pitch_deg = REFLEX_ACTION_DEFAULT_KICK_PITCH_DEG;
+    c.trigger_fov_punch = REFLEX_ACTION_DEFAULT_FOV_PUNCH;
+    c.decay_tau_ms = REFLEX_ACTION_DEFAULT_DECAY_TAU_MS;
+    c.trigger_threshold = REFLEX_ACTION_DEFAULT_TRIGGER_THR;
+    c.aim_threshold = REFLEX_ACTION_DEFAULT_AIM_THR;
+    c.trigger_cooldown_ms = REFLEX_ACTION_DEFAULT_KICK_COOLDOWN_MS;
+    return c;
+}
+
+static MetalReflexActionConfig reflex_sanitize_action_config(MetalReflexActionConfig c) {
+    if (!isfinite(c.max_steer_yaw_deg) || c.max_steer_yaw_deg <= 0.0f) {
+        c.max_steer_yaw_deg = REFLEX_ACTION_DEFAULT_STEER_YAW_DEG;
+    }
+    if (!isfinite(c.max_steer_roll_deg) || c.max_steer_roll_deg <= 0.0f) {
+        c.max_steer_roll_deg = REFLEX_ACTION_DEFAULT_STEER_ROLL_DEG;
+    }
+    if (!isfinite(c.trigger_kick_pitch_deg) || c.trigger_kick_pitch_deg <= 0.0f) {
+        c.trigger_kick_pitch_deg = REFLEX_ACTION_DEFAULT_KICK_PITCH_DEG;
+    }
+    if (!isfinite(c.trigger_fov_punch) || c.trigger_fov_punch <= 0.0f) {
+        c.trigger_fov_punch = REFLEX_ACTION_DEFAULT_FOV_PUNCH;
+    }
+    if (!isfinite(c.decay_tau_ms) || c.decay_tau_ms <= 0.0f) {
+        c.decay_tau_ms = REFLEX_ACTION_DEFAULT_DECAY_TAU_MS;
+    }
+    if (!isfinite(c.trigger_threshold) || c.trigger_threshold <= 0.0f) {
+        c.trigger_threshold = REFLEX_ACTION_DEFAULT_TRIGGER_THR;
+    }
+    if (!isfinite(c.aim_threshold) || c.aim_threshold <= 0.0f) {
+        c.aim_threshold = REFLEX_ACTION_DEFAULT_AIM_THR;
+    }
+    if (!isfinite(c.trigger_cooldown_ms) || c.trigger_cooldown_ms <= 0.0f) {
+        c.trigger_cooldown_ms = REFLEX_ACTION_DEFAULT_KICK_COOLDOWN_MS;
+    }
+    return c;
+}
 
 static uint64_t now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -383,8 +468,9 @@ static inline float reflex_shape_stick(float val, float dz, float gamma) {
 }
 
 // Must be called with ctx->lock held. Compiles and caches one specialized
-// reflex_frame_warp pipeline state for the 5-bit function-constant key:
-//   bit0 has_translation, bit1 has_depth, bit2 has_fg_lock, bit3 has_mv, bit4 has_ui.
+// reflex_frame_warp pipeline state for the 6-bit function-constant key:
+//   bit0 has_translation, bit1 has_depth, bit2 has_fg_lock, bit3 has_mv,
+//   bit4 has_ui, bit5 has_reticle.
 static id<MTLComputePipelineState> reflex_make_warp_pso_locked(
     MetalReflexContext *ctx,
     uint32_t key
@@ -395,14 +481,15 @@ static id<MTLComputePipelineState> reflex_make_warp_pso_locked(
     if (!ctx->warp_lib) return nil;
 
     MTLFunctionConstantValues *cv = [[MTLFunctionConstantValues alloc] init];
-    const bool vals[5] = {
+    const bool vals[6] = {
         (key & 1u) != 0u,
         (key & 2u) != 0u,
         (key & 4u) != 0u,
         (key & 8u) != 0u,
         (key & 16u) != 0u,
+        (key & 32u) != 0u,
     };
-    for (uint32_t i = 0; i < 5u; ++i) {
+    for (uint32_t i = 0; i < 6u; ++i) {
         [cv setConstantValue:&vals[i] type:MTLDataTypeBool atIndex:i];
     }
     NSError *err = nil;
@@ -439,6 +526,8 @@ MetalReflexContext *metal_reflex_create(void *mtl_device, const MetalReflexConfi
         ctx->gpu_event = ev;
         ctx->stick_gamma = 1.0f;
         ctx->stick_deadzone = 0.0f;
+        ctx->action_cfg = reflex_default_action_config();
+        ctx->action_rt_armed = true;
         pthread_mutex_init(&ctx->lock, NULL);
 
         if (config->enable_frame_warp) {
@@ -541,6 +630,7 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
     uint64_t last_sub = 0;
     uint64_t last_frame = 0;
     uint64_t predicted_gpu_end_ns = 0;
+    double input_read_advance_ms = 0.0;
 
     pthread_mutex_lock(&ctx->lock);
     if (ctx->mode == METAL_REFLEX_MODE_OFF) {
@@ -585,6 +675,13 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
     if (ctx->config.target_fps > 0.0) {
         period_ms = 1000.0 / ctx->config.target_fps;
     }
+    // v1.4: Reflex 1 late-latching input-read alignment. Only active after the
+    // caller has actually called metal_reflex_mark_input_read at least once.
+    if (ctx->input_read_seen &&
+        ctx->ema_input_read_offset_ms > 0.2 &&
+        ctx->ema_input_read_offset_ms < 0.5 * ctx->ema_cpu_sim_ms) {
+        input_read_advance_ms = fmin(ctx->ema_input_read_offset_ms * 0.5, 1.5);
+    }
     pthread_mutex_unlock(&ctx->lock);
 
     // Unified late-latch sleep: compute the adaptive wake deadline first, then
@@ -607,6 +704,13 @@ void metal_reflex_sleep(MetalReflexContext *ctx) {
             if (pace_sleep_ms > 5000.0) pace_sleep_ms = 5000.0;
             sleep_target_ms = pace_sleep_ms;
         }
+    }
+
+    // v1.4: slightly advance the wake target when input-read alignment shows
+    // the game consumes input late in the CPU window.
+    if (sleep_target_ms > 0.0 && input_read_advance_ms > 0.0) {
+        sleep_target_ms -= input_read_advance_ms;
+        if (sleep_target_ms < 0.0) sleep_target_ms = 0.0;
     }
 
     if (sleep_target_ms > 0.0) {
@@ -685,6 +789,28 @@ void metal_reflex_mark_sim_end(MetalReflexContext *ctx) {
         }
         ctx->p90_cpu_sim_ms = window_push(
             ctx->cpu_window, &ctx->cpu_window_count, &ctx->cpu_window_pos, sim_ms);
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+void metal_reflex_mark_input_read(MetalReflexContext *ctx) {
+    if (!ctx) return;
+    uint64_t t = now_ns();
+    pthread_mutex_lock(&ctx->lock);
+    const uint64_t start = ctx->pending_sim_start_ns;
+    if (start > 0 && t >= start) {
+        const double offset_ms = (double)(t - start) / 1e6;
+        if (offset_ms < 50.0) {
+            if (!ctx->input_read_seen || ctx->ema_input_read_offset_ms <= 0.0) {
+                ctx->ema_input_read_offset_ms = offset_ms;
+            } else {
+                double alpha = ctx->config.ema_alpha;
+                if (!(alpha > 0.0 && alpha <= 1.0)) alpha = 0.25;
+                ctx->ema_input_read_offset_ms =
+                    alpha * offset_ms + (1.0 - alpha) * ctx->ema_input_read_offset_ms;
+            }
+            ctx->input_read_seen = true;
+        }
     }
     pthread_mutex_unlock(&ctx->lock);
 }
@@ -831,6 +957,19 @@ bool metal_reflex_encode_frame_warp_mv(
                 u.depth_c1 = -drange;
             }
         }
+        // v1.4: screen roll around +Z optical axis + reactive reticle uniforms.
+        {
+            const bool has_roll = isfinite(params->delta_roll_rad) &&
+                                  fabsf(params->delta_roll_rad) > 1e-6f;
+            u.has_roll = has_roll ? 1u : 0u;
+            u.cos_roll = has_roll ? cosf(params->delta_roll_rad) : 1.0f;
+            u.sin_roll = has_roll ? sinf(params->delta_roll_rad) : 0.0f;
+            u.reticle_pulse = (isfinite(params->reticle_pulse) && params->reticle_pulse > 0.0f)
+                ? fminf(params->reticle_pulse, 1.0f) : 0.0f;
+            u.reticle_radius_px = (isfinite(params->reticle_radius_px) &&
+                                   params->reticle_radius_px > 0.0f)
+                ? params->reticle_radius_px : 6.0f;
+        }
         float eff_zoom = (isfinite(params->overscan_zoom) && params->overscan_zoom > 1.0f)
             ? params->overscan_zoom
             : 1.0f;
@@ -838,8 +977,9 @@ bool metal_reflex_encode_frame_warp_mv(
             float cap = (isfinite(params->max_overscan_zoom) && params->max_overscan_zoom > 1.0f)
                 ? params->max_overscan_zoom
                 : 1.08f;
-            float req = metal_reflex_compute_required_overscan(
-                params->delta_yaw_rad, params->delta_pitch_rad,
+            const float roll = isfinite(params->delta_roll_rad) ? params->delta_roll_rad : 0.0f;
+            float req = reflex_compute_required_overscan_roll(
+                params->delta_yaw_rad, params->delta_pitch_rad, roll,
                 params->fov_y_rad, aspect, cap);
             if (req > eff_zoom) eff_zoom = req;
         }
@@ -923,12 +1063,14 @@ bool metal_reflex_encode_frame_warp_mv(
         const bool k_has_fg = use_depth && (fg_lock_depth_m > 0.0f);
         const bool k_has_mv = k_has_fg && use_mv;
         const bool k_has_ui = use_ui;
+        const bool k_has_reticle = params->enable_reticle_overlay;
         const uint32_t pso_key =
             (k_has_trans ? 1u : 0u) |
             (k_has_depth ? 2u : 0u) |
             (k_has_fg ? 4u : 0u) |
             (k_has_mv ? 8u : 0u) |
-            (k_has_ui ? 16u : 0u);
+            (k_has_ui ? 16u : 0u) |
+            (k_has_reticle ? 32u : 0u);
         pthread_mutex_lock(&ctx->lock);
         id<MTLComputePipelineState> pso = ctx->pso_warp_variants[pso_key];
         if (!pso) {
@@ -1838,6 +1980,7 @@ static bool overscan_corners_inside(
     float inv_zoom,
     float delta_yaw_rad,
     float delta_pitch_rad,
+    float delta_roll_rad,
     float tan_x,
     float tan_y
 ) {
@@ -1845,11 +1988,15 @@ static bool overscan_corners_inside(
     const float sp = sinf(delta_pitch_rad);
     const float cy = cosf(delta_yaw_rad);
     const float sy = sinf(delta_yaw_rad);
+    const float cr = cosf(delta_roll_rad);
+    const float sr = sinf(delta_roll_rad);
     const float signs[2] = { -1.0f, 1.0f };
     for (int iy = 0; iy < 2; ++iy) {
         for (int ix = 0; ix < 2; ++ix) {
-            const float rx = signs[ix] * inv_zoom * tan_x;
-            const float ry = signs[iy] * inv_zoom * tan_y;
+            const float rx0 = signs[ix] * inv_zoom * tan_x;
+            const float ry0 = signs[iy] * inv_zoom * tan_y;
+            const float rx = cr * rx0 - sr * ry0;
+            const float ry = sr * rx0 + cr * ry0;
             const float rz = 1.0f;
             const float rpx = rx;
             const float rpy = cp * ry - sp * rz;
@@ -1867,19 +2014,22 @@ static bool overscan_corners_inside(
     return true;
 }
 
-float metal_reflex_compute_required_overscan(
+static float reflex_compute_required_overscan_roll(
     float delta_yaw_rad,
     float delta_pitch_rad,
+    float delta_roll_rad,
     float fov_y_rad,
     float aspect,
     float max_zoom
 ) {
     if (!isfinite(delta_yaw_rad) || !isfinite(delta_pitch_rad) ||
+        !isfinite(delta_roll_rad) ||
         !isfinite(fov_y_rad) || !(fov_y_rad > 0.0f) ||
         !isfinite(aspect) || !(aspect > 0.0f)) {
         return 1.0f;
     }
-    if (fabsf(delta_yaw_rad) < 1e-5f && fabsf(delta_pitch_rad) < 1e-5f) {
+    if (fabsf(delta_yaw_rad) < 1e-5f && fabsf(delta_pitch_rad) < 1e-5f &&
+        fabsf(delta_roll_rad) < 1e-5f) {
         return 1.0f;
     }
     if (!isfinite(max_zoom) || max_zoom <= 1.0f) max_zoom = 1.08f;
@@ -1887,17 +2037,20 @@ float metal_reflex_compute_required_overscan(
 
     const float tan_y = tanf(fov_y_rad * 0.5f);
     const float tan_x = tan_y * aspect;
-    if (overscan_corners_inside(1.0f, delta_yaw_rad, delta_pitch_rad, tan_x, tan_y)) {
+    if (overscan_corners_inside(1.0f, delta_yaw_rad, delta_pitch_rad,
+                                delta_roll_rad, tan_x, tan_y)) {
         return 1.0f;
     }
     float lo = 1.0f / max_zoom;
     float hi = 1.0f;
-    if (!overscan_corners_inside(lo, delta_yaw_rad, delta_pitch_rad, tan_x, tan_y)) {
+    if (!overscan_corners_inside(lo, delta_yaw_rad, delta_pitch_rad,
+                                 delta_roll_rad, tan_x, tan_y)) {
         return max_zoom;
     }
     for (int iter = 0; iter < 14; ++iter) {
         float mid = 0.5f * (lo + hi);
-        if (overscan_corners_inside(mid, delta_yaw_rad, delta_pitch_rad, tan_x, tan_y)) {
+        if (overscan_corners_inside(mid, delta_yaw_rad, delta_pitch_rad,
+                                    delta_roll_rad, tan_x, tan_y)) {
             lo = mid;
         } else {
             hi = mid;
@@ -1907,6 +2060,17 @@ float metal_reflex_compute_required_overscan(
     if (zoom < 1.0f) zoom = 1.0f;
     if (zoom > max_zoom) zoom = max_zoom;
     return zoom;
+}
+
+float metal_reflex_compute_required_overscan(
+    float delta_yaw_rad,
+    float delta_pitch_rad,
+    float fov_y_rad,
+    float aspect,
+    float max_zoom
+) {
+    return reflex_compute_required_overscan_roll(
+        delta_yaw_rad, delta_pitch_rad, 0.0f, fov_y_rad, aspect, max_zoom);
 }
 
 void metal_reflex_record_relative_delta(
@@ -2222,6 +2386,7 @@ bool metal_reflex_compute_lead_warp(
     out_params->auto_overscan = false;
     out_params->max_overscan_zoom = (float)max_overscan_cap;
     pthread_mutex_unlock(&ctx->lock);
+    metal_reflex_apply_action_warp(ctx, now_s, out_params);
     return true;
 }
 
@@ -2347,6 +2512,17 @@ bool metal_reflex_compute_extrap_residual_warp(
     out_params->overscan_zoom = req_zoom;
     out_params->auto_overscan = false;
     out_params->max_overscan_zoom = cap;
+    double action_now = input->present_time_s;
+    if (!isfinite(action_now) || action_now == 0.0) {
+        if (isfinite(input->frame_render_time_s) && input->frame_render_time_s != 0.0) {
+            action_now = input->frame_render_time_s;
+        } else {
+            pthread_mutex_lock(&ctx->lock);
+            action_now = ctx->action_has_record_s ? ctx->action_last_record_s : 0.0;
+            pthread_mutex_unlock(&ctx->lock);
+        }
+    }
+    metal_reflex_apply_action_warp(ctx, action_now, out_params);
     return true;
 }
 
@@ -2394,6 +2570,220 @@ float metal_reflex_get_suggested_fg_lock_depth(
     return cut;
 }
 
+// ---------------------------------------------------------------------------
+// v1.4: Anticipatory action-warp (steering lean + trigger kick + reticle).
+// All state is zero-initialised / zero-safe: a context with every action flag
+// disabled keeps apply_action_warp a bit-exact no-op.
+// ---------------------------------------------------------------------------
+static void reflex_action_clear_locked(MetalReflexContext *ctx) {
+    ctx->action_rt_armed = true;
+    ctx->action_has_record_s = false;
+    ctx->action_has_eval_s = false;
+    ctx->action_has_kick_s = false;
+    ctx->action_last_record_s = 0.0;
+    ctx->action_last_eval_s = 0.0;
+    ctx->action_last_kick_s = 0.0;
+    ctx->action_ls_x_ema = 0.0f;
+    ctx->action_left_trigger = 0.0f;
+    ctx->action_right_trigger = 0.0f;
+    ctx->action_yaw_rad = 0.0f;
+    ctx->action_pitch_rad = 0.0f;
+    ctx->action_roll_rad = 0.0f;
+    ctx->action_fov_punch = 0.0f;
+    ctx->action_reticle_pulse = 0.0f;
+}
+
+static void reflex_action_reset_at_locked(MetalReflexContext *ctx, double now_s) {
+    reflex_action_clear_locked(ctx);
+    ctx->action_has_record_s = true;
+    ctx->action_last_record_s = now_s;
+    ctx->action_has_eval_s = true;
+    ctx->action_last_eval_s = now_s;
+}
+
+static void reflex_action_decay_locked(MetalReflexContext *ctx, double now_s) {
+    if (!ctx->action_has_eval_s) {
+        ctx->action_has_eval_s = true;
+        ctx->action_last_eval_s = now_s;
+        return;
+    }
+    if (now_s < ctx->action_last_eval_s) {
+        reflex_action_reset_at_locked(ctx, now_s);
+        return;
+    }
+    const double dt = now_s - ctx->action_last_eval_s;
+    ctx->action_last_eval_s = now_s;
+    if (dt <= 0.0) return;
+    double tau_ms = (double)ctx->action_cfg.decay_tau_ms;
+    if (!(tau_ms > 0.0)) tau_ms = REFLEX_ACTION_DEFAULT_DECAY_TAU_MS;
+    const double x = dt * 1000.0 / tau_ms;
+    const float f = (x > 80.0) ? 0.0f : (float)exp(-x);
+    ctx->action_yaw_rad *= f;
+    ctx->action_pitch_rad *= f;
+    ctx->action_roll_rad *= f;
+    ctx->action_fov_punch *= f;
+    ctx->action_reticle_pulse *= f;
+    if (fabsf(ctx->action_yaw_rad) < 1e-7f) ctx->action_yaw_rad = 0.0f;
+    if (fabsf(ctx->action_pitch_rad) < 1e-7f) ctx->action_pitch_rad = 0.0f;
+    if (fabsf(ctx->action_roll_rad) < 1e-7f) ctx->action_roll_rad = 0.0f;
+    if (fabsf(ctx->action_fov_punch) < 1e-9f) ctx->action_fov_punch = 0.0f;
+    if (fabsf(ctx->action_reticle_pulse) < 1e-7f) ctx->action_reticle_pulse = 0.0f;
+}
+
+void metal_reflex_set_action_config(MetalReflexContext *ctx, const MetalReflexActionConfig *cfg) {
+    if (!ctx) return;
+    pthread_mutex_lock(&ctx->lock);
+    if (cfg) {
+        ctx->action_cfg = reflex_sanitize_action_config(*cfg);
+    } else {
+        ctx->action_cfg = reflex_default_action_config();
+    }
+    reflex_action_clear_locked(ctx);
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+void metal_reflex_record_action(
+    MetalReflexContext *ctx,
+    float left_stick_x,
+    float left_stick_y,
+    float left_trigger,
+    float right_trigger,
+    uint32_t buttons_mask,
+    double now_s
+) {
+    (void)left_stick_y;
+    if (!ctx || !isfinite(now_s)) return;
+    if (!isfinite(left_stick_x)) left_stick_x = 0.0f;
+    if (!isfinite(left_trigger)) left_trigger = 0.0f;
+    if (!isfinite(right_trigger)) right_trigger = 0.0f;
+    left_stick_x = fminf(fmaxf(left_stick_x, -1.0f), 1.0f);
+    left_trigger = fminf(fmaxf(left_trigger, 0.0f), 1.0f);
+    right_trigger = fminf(fmaxf(right_trigger, 0.0f), 1.0f);
+
+    pthread_mutex_lock(&ctx->lock);
+    const MetalReflexActionConfig cfg = ctx->action_cfg;
+    const bool backward =
+        (ctx->action_has_record_s && now_s < ctx->action_last_record_s - 1e-9) ||
+        (ctx->action_has_eval_s && now_s < ctx->action_last_eval_s - 1e-9);
+    if (backward) {
+        reflex_action_reset_at_locked(ctx, now_s);
+    } else {
+        reflex_action_decay_locked(ctx, now_s);
+    }
+
+    double rec_dt = 0.0;
+    if (!backward && ctx->action_has_record_s && now_s > ctx->action_last_record_s) {
+        rec_dt = now_s - ctx->action_last_record_s;
+        if (rec_dt > 1.0) rec_dt = 1.0;
+    }
+    const float alpha = (rec_dt > 0.0)
+        ? (float)(1.0 - exp(-rec_dt / 0.025)) : 0.0f;
+    const float delta_ls = left_stick_x - ctx->action_ls_x_ema;
+    ctx->action_ls_x_ema += alpha * (left_stick_x - ctx->action_ls_x_ema);
+    ctx->action_last_record_s = now_s;
+    ctx->action_has_record_s = true;
+    ctx->action_left_trigger = left_trigger;
+    ctx->action_right_trigger = right_trigger;
+    ctx->action_buttons_mask = buttons_mask;
+
+    if (cfg.enable_steering_lean) {
+        const float sat = tanhf(delta_ls * 2.5f);
+        const float max_yaw = cfg.max_steer_yaw_deg * (float)M_PI / 180.0f;
+        const float max_roll = cfg.max_steer_roll_deg * (float)M_PI / 180.0f;
+        ctx->action_yaw_rad = max_yaw * sat;
+        ctx->action_roll_rad = max_roll * sat;
+    } else {
+        ctx->action_yaw_rad = 0.0f;
+        ctx->action_roll_rad = 0.0f;
+    }
+
+    const float thr = cfg.trigger_threshold;
+    if (right_trigger < thr * 0.75f) {
+        ctx->action_rt_armed = true;
+    }
+    if (cfg.enable_trigger_kick) {
+        if (ctx->action_rt_armed && right_trigger >= thr) {
+            ctx->action_rt_armed = false;
+            const bool cooldown_ok = !ctx->action_has_kick_s ||
+                (now_s - ctx->action_last_kick_s >=
+                 (double)cfg.trigger_cooldown_ms * 1e-3);
+            if (cooldown_ok) {
+                if (left_trigger >= cfg.aim_threshold) {
+                    ctx->action_pitch_rad =
+                        cfg.trigger_kick_pitch_deg * (float)M_PI / 180.0f;
+                    ctx->action_fov_punch = cfg.trigger_fov_punch;
+                    ctx->action_reticle_pulse = 1.0f;
+                } else {
+                    // Hip-fire: gentler 45% FOV punch only.
+                    ctx->action_pitch_rad = 0.0f;
+                    ctx->action_fov_punch = 0.45f * cfg.trigger_fov_punch;
+                    ctx->action_reticle_pulse = 0.7f;
+                }
+                ctx->action_last_kick_s = now_s;
+                ctx->action_has_kick_s = true;
+                ctx->action_kicks_triggered += 1u;
+            }
+        }
+    } else {
+        if (right_trigger >= thr) ctx->action_rt_armed = false;
+        ctx->action_pitch_rad = 0.0f;
+        ctx->action_fov_punch = 0.0f;
+        ctx->action_reticle_pulse = 0.0f;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+}
+
+void metal_reflex_apply_action_warp(
+    MetalReflexContext *ctx,
+    double now_s,
+    MetalReflexWarpParams *inout_params
+) {
+    if (!ctx || !inout_params || !isfinite(now_s)) return;
+
+    pthread_mutex_lock(&ctx->lock);
+    const MetalReflexActionConfig cfg = ctx->action_cfg;
+    const bool any_enabled = cfg.enable_steering_lean ||
+                             cfg.enable_trigger_kick ||
+                             cfg.enable_reticle_overlay;
+    if (!any_enabled) {
+        pthread_mutex_unlock(&ctx->lock);
+        return;
+    }
+    if (ctx->action_has_eval_s && now_s < ctx->action_last_eval_s) {
+        reflex_action_reset_at_locked(ctx, now_s);
+    } else {
+        reflex_action_decay_locked(ctx, now_s);
+    }
+    const float yaw = ctx->action_yaw_rad;
+    const float pitch = ctx->action_pitch_rad;
+    const float roll = ctx->action_roll_rad;
+    const float fov_punch = ctx->action_fov_punch;
+    const float reticle_pulse = ctx->action_reticle_pulse;
+    const bool aiming = ctx->action_left_trigger >= cfg.aim_threshold;
+    pthread_mutex_unlock(&ctx->lock);
+
+    if (cfg.enable_steering_lean) {
+        if (yaw != 0.0f) inout_params->delta_yaw_rad += yaw;
+        if (roll != 0.0f) inout_params->delta_roll_rad += roll;
+    }
+    if (cfg.enable_trigger_kick) {
+        if (pitch != 0.0f) inout_params->delta_pitch_rad += pitch;
+        if (fov_punch != 0.0f) {
+            float base = inout_params->overscan_zoom;
+            if (!(isfinite(base) && base > 1.0f)) base = 1.0f;
+            inout_params->overscan_zoom = base * (1.0f + fov_punch);
+        }
+    }
+    if (cfg.enable_reticle_overlay) {
+        if (aiming) {
+            inout_params->enable_reticle_overlay = true;
+            inout_params->reticle_pulse = reticle_pulse;
+        } else {
+            inout_params->enable_reticle_overlay = false;
+        }
+    }
+}
+
 void metal_reflex_reset_latency_stats(MetalReflexContext *ctx) {
     if (!ctx) return;
     pthread_mutex_lock(&ctx->lock);
@@ -2437,5 +2827,7 @@ void metal_reflex_get_stats(const MetalReflexContext *ctx, MetalReflexStats *out
     out_stats->suggested_fg_lock_depth_m = mctx->suggested_fg_lock_depth_m;
     out_stats->learned_stick_gamma = mctx->stick_gamma;
     out_stats->learned_stick_deadzone = mctx->stick_deadzone;
+    out_stats->ema_input_read_offset_ms = mctx->ema_input_read_offset_ms;
+    out_stats->action_kicks_triggered = mctx->action_kicks_triggered;
     pthread_mutex_unlock(&mctx->lock);
 }

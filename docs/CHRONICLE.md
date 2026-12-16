@@ -629,3 +629,25 @@ An experimental hardware probe measured wall-clock delta from raw USB gamepad st
 - **`depth+3D warp pass` (`make bench`):** **`0.0641 ms`** (down from `0.0827 ms`, **−22.5 %**).
 - **`30 → 300 FPS (x10)` residual warp median (`make bench`):** **`0.018 ms`** (max `0.020 ms`, **5.17× faster** than `v1.0.0`'s `0.093 ms` — all 10 warps/frame total `0.18 ms`!).
 - **Test 19 (`Nonlinear Stick Curve`):** `learned gamma=2.0000, dz=0.1000, gain=-3.0000`; velocity error at `[0.35, 0.65, 0.95]` = **`[0.00%, 0.00%, 0.00%]`** vs `239.80%` linear error on fine aiming!
+
+---
+
+## 2026-12-16 — v1.4.0: Action-Warp (Steering Lean & Trigger Kick), Reactive 144–300 Hz Reticle (`FC_HAS_RETICLE`) & Input-Read Late-Latching Alignment
+
+**Changes**
+
+1. **Version bump:** `1.4.0` (`METAL_REFLEX_VERSION_MINOR 4`, `"1.4.0"`); appended optional trailing fields to `MetalReflexWarpParams` (`delta_roll_rad`, `enable_reticle_overlay`, `reticle_pulse`, `reticle_radius_px`) and `MetalReflexStats` (`ema_input_read_offset_ms`, `action_kicks_triggered`) preserving 100 % ABI compatibility.
+2. **Action-Warp (`MetalReflexActionConfig`, `metal_reflex_set_action_config`, `metal_reflex_record_action`, `metal_reflex_apply_action_warp`):**
+   - High-pass derivative steering/strafe anticipation (bounded micro-yaw & roll decaying smoothly to `0.000°` with zero permanent tilt).
+   - Rising-edge trigger kick (micro-pitch recoil + FOV zoom pulse with cooldown and exponential decay) + roll-aware auto-overscan.
+3. **6-bit PSO specialization (`FC_HAS_RETICLE`, `pso_warp_variants[64]`, `160 B` uniforms):**
+   - Zero-cost dead-code elimination when reticle is disabled; sub-pixel anti-aliased dark-outlined reactive center reticle with `±20 px` early-out and trigger contraction/highlight when enabled.
+4. **Reflex 1 input-read alignment (`metal_reflex_mark_input_read`):** measures `sim_start → input_read` EMA offset and aligns sleep wakeup when active.
+5. **New Tests 20 & 21** + [ADR-011](ADR/ADR-011-action-warp-reactive-reticle-and-input-read-alignment.md) + `README.md`.
+
+**Measurements (`make clean && make test && make bench`, STRICT — Apple M4 Max, 1080p, universal `x86_64 arm64`)**
+
+- **ALL 21/21 GPU tests PASS** (0 warnings under `-Wall -Wextra -Werror`).
+- **Test 20 (`Action-Warp + MV+Depth Lock`):** `steer0 = 0.3453° / 0.2467°` → `160 ms: 0.0020° / 0.0014°`; `kick = +0.1800° / +0.400% FOV` → `160 ms: 0.0006°`; **`0/134,848`** character mismatches, **`0`** leaks.
+- **Test 21 (`Reactive Reticle + Input-Read Alignment`):** `off_bit_exact = 1`, `pulse_diffs = 136` strictly inside `±20 px` (`outside_diffs = 0/0`), `x10` reticle GPU median **`0.0203–0.0376 ms`**, `input_read_offset = 0.250 ms`.
+- **`make bench`:** `depth+3D warp pass = 0.0630 ms`, `30 → 300 FPS (x10)` residual warp median **`0.019 ms`** (max `0.022 ms`).
